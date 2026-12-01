@@ -21,10 +21,15 @@ RUMLOGNG_DB_PATH : Path
 """
 import re
 import sqlite3
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import UTC, datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import fcc_db
+
+if TYPE_CHECKING:
+    from appconfig import AppConfig
 
 _5BD_BANDS  = frozenset({'80M', '40M', '20M', '15M', '10M'})
 _WARC_BANDS = frozenset({'30M', '17M', '12M'})
@@ -905,3 +910,173 @@ class ADIFLog:
         if s in self._was_worked.get(b, set()):
             return 'worked'
         return 'new'
+
+
+# -- full QSO records -------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class QsoRecord:
+    """One logged QSO with the fields needed for path analysis.
+
+    Attributes
+    ----------
+    timestamp : datetime
+        QSO start time (UTC).
+    call : str
+        Worked station's callsign.
+    band : str
+        Upper-case band name (e.g. ``'80M'``).
+    freq_mhz : float or None
+        Frequency in MHz, if logged.
+    mode : str
+        Upper-case mode.
+    rst_sent, rst_rcvd : str
+        Reports sent and received ('' if not logged).
+    locator : str
+        Worked station's Maidenhead locator ('' if not logged).
+    my_grid : str
+        Operator's locator for this QSO ('' if not logged).
+    dxcc : int or None
+        ADIF DXCC entity number of the worked station, if logged.
+    qsl : str
+        QSL status: ``'P'`` paper QSL received and/or ``'L'`` LoTW confirmed
+        (e.g. ``'PL'``); ``'S'`` if not confirmed but a QSL was sent (paper or
+        LoTW upload); ``''`` otherwise.
+    """
+
+    timestamp: datetime
+    call: str
+    band: str
+    freq_mhz: float | None
+    mode: str
+    rst_sent: str
+    rst_rcvd: str
+    locator: str
+    my_grid: str
+    dxcc: int | None
+    qsl: str
+
+
+def read_qso_records(config: 'AppConfig') -> list[QsoRecord]:
+    """Read every QSO from the configured log source, with full details.
+
+    Uses the same source selection as DX Spotter: the RumLogNG database when
+    ``config.log_source == 'rumlogng'`` (opened read-only), otherwise the
+    ADIF file at ``config.adif_path``.
+
+    Parameters
+    ----------
+    config : AppConfig
+        Application configuration (``log_source`` and ``adif_path``).
+
+    Returns
+    -------
+    list[QsoRecord]
+        All QSOs with a callsign, band and valid date/time, in log order.
+        Empty if the source cannot be read (a warning is printed).
+    """
+    if config.log_source == 'rumlogng':
+        return _read_rumlogng_records(RUMLOGNG_DB_PATH)
+    if config.adif_path:
+        return _read_adif_records(config.adif_path)
+    print('Warning: no log source configured')
+    return []
+
+
+def _int_or_none(value: str | float | None) -> int | None:
+    # Integer value of a log field, or None if it is missing or not a number.
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _qsl_status(paper_confirmed: bool, lotw_confirmed: bool, sent: bool) -> str:
+    # QsoRecord.qsl code: 'P' and/or 'L' when confirmed, else 'S' if sent.
+    status = ('P' if paper_confirmed else '') + ('L' if lotw_confirmed else '')
+    return status or ('S' if sent else '')
+
+
+def _read_rumlogng_records(db_path: Path) -> list[QsoRecord]:
+    # Full QSO records from RumLogNG (read-only). ZQRG is in kHz, ZDATETIME in
+    # seconds since the Core Data epoch, and ZUSER_1 holds the operator grid.
+    # ZQSL / ZLOTWQSL: 'X' = confirmed, 'S' = sent.
+    if not db_path.exists():
+        print(f'Warning: RumLogNG database not found: {db_path}')
+        return []
+    try:
+        conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
+        try:
+            rows = conn.execute(
+                'SELECT ZDATETIME, ZCALLSIGN, ZBAND, ZQRG, ZMODE, ZRSTTX, ZRSTRX, '
+                'ZLOCATOR, ZUSER_1, ZDXCCADIF, ZQSL, ZLOTWQSL FROM ZCORE_QSO '
+                'WHERE ZCALLSIGN IS NOT NULL AND ZBAND IS NOT NULL'
+            ).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error as e:
+        print(f'Warning: could not read RumLogNG database: {e}')
+        return []
+    records: list[QsoRecord] = []
+    for (cf_ts, call, band, qrg_khz, mode, rst_tx, rst_rx, locator, my_grid, dxcc,
+         qsl, lotw) in rows:
+        try:
+            timestamp = datetime.fromtimestamp(float(cf_ts) + _CF_EPOCH, tz=UTC)
+        except (TypeError, ValueError, OSError):
+            continue
+        records.append(QsoRecord(
+            timestamp=timestamp,
+            call=call,
+            band=band.upper(),
+            freq_mhz=float(qrg_khz) / 1000.0 if qrg_khz else None,
+            mode=(mode or '').upper(),
+            rst_sent=str(rst_tx or ''),
+            rst_rcvd=str(rst_rx or ''),
+            locator=(locator or '').strip(),
+            my_grid=(my_grid or '').strip(),
+            dxcc=_int_or_none(dxcc),
+            qsl=_qsl_status(qsl == 'X', lotw == 'X', 'S' in (qsl, lotw)),
+        ))
+    return records
+
+
+def _read_adif_records(filepath: str) -> list[QsoRecord]:
+    # Full QSO records from an ADIF file (FREQ is in MHz).
+    try:
+        with open(filepath, encoding='utf-8', errors='replace') as f:
+            content = f.read()
+    except OSError as e:
+        print(f'Warning: could not read ADIF file: {e}')
+        return []
+    records: list[QsoRecord] = []
+    for rec in ADIFLog._parse(content):
+        call, band = rec.get('CALL', ''), rec.get('BAND', '').upper()
+        time_on = rec.get('TIME_ON', '').ljust(6, '0')[:6]
+        try:
+            timestamp = datetime.strptime(
+                rec.get('QSO_DATE', '') + time_on, '%Y%m%d%H%M%S'
+            ).replace(tzinfo=UTC)
+            freq_mhz: float | None = float(rec['FREQ']) if rec.get('FREQ') else None
+        except ValueError:
+            continue
+        if not call or not band:
+            continue
+        records.append(QsoRecord(
+            timestamp=timestamp,
+            call=call,
+            band=band,
+            freq_mhz=freq_mhz,
+            mode=rec.get('MODE', '').upper(),
+            rst_sent=rec.get('RST_SENT', ''),
+            rst_rcvd=rec.get('RST_RCVD', ''),
+            locator=rec.get('GRIDSQUARE', '').strip(),
+            my_grid=rec.get('MY_GRIDSQUARE', rec.get('MYGRID', '')).strip(),
+            dxcc=_int_or_none(rec.get('DXCC')),
+            qsl=_qsl_status(
+                rec.get('QSL_RCVD', '').upper() == 'Y',
+                rec.get('LOTW_QSL_RCVD', '').upper() == 'Y',
+                'Y' in (rec.get('QSL_SENT', '').upper(), rec.get('LOTW_QSL_SENT', '').upper()),
+            ),
+        ))
+    return records

@@ -4,15 +4,16 @@ Downloads the FCC ULS (Universal Licensing System) amateur radio license
 database and builds a local SQLite cache that maps callsigns to approximate
 geographic coordinates.
 
-US coordinates come from the FCC LA (Location) table when present — this
-covers club stations, repeater trustees, and some fixed stations.  For the
-majority of individual HF operators (who have no LA record), the operator's
-state from the EN (Entity) table is used together with a hardcoded state
-centroid.  Canadian stations are resolved to province centroids via callsign-
+The FCC amateur data carries no coordinates, so US stations are placed at
+the center of the licensee's ZIP code (EN table mailing address), using the
+US Census ZIP Code Tabulation Area (ZCTA) gazetteer.  When the ZIP is missing
+or not a ZCTA (e.g. P.O.-box-only ZIPs), the hardcoded state centroid is used
+instead.  Canadian stations are resolved to province centroids via callsign-
 prefix mapping.
 
 Database location: ``~/Library/Application Support/DXSpotter/fcc_calls.db``
-Source URL: ``https://data.fcc.gov/download/pub/uls/complete/l_amat.zip``
+Source URLs: ``https://data.fcc.gov/download/pub/uls/complete/l_amat.zip`` and
+:data:`ZCTA_URL`
 """
 from __future__ import annotations
 
@@ -29,6 +30,13 @@ from pathlib import Path
 from typing import Callable
 
 FCC_ULS_URL: str = "https://data.fcc.gov/download/pub/uls/complete/l_amat.zip"
+
+# US Census ZCTA gazetteer: tab-separated, one row per 5-digit ZIP with the
+# internal-point latitude/longitude (INTPTLAT / INTPTLONG columns)
+ZCTA_URL: str = (
+    "https://www2.census.gov/geo/docs/maps-data/data/gazetteer/"
+    "2024_Gazetteer/2024_Gaz_zcta_national.zip"
+)
 
 # Leading alphanumeric run — handles TI8/W2RE → TI8 and NC3G/4 → NC3G
 _BASE_CALL_RE = re.compile(r"^([A-Z0-9]+)", re.IGNORECASE)
@@ -255,14 +263,43 @@ def _dms_to_decimal(
 
 # ── database build ────────────────────────────────────────────────────────────
 
+
+def _download_zip_centroids() -> dict[str, tuple[float, float]]:
+    # Download the Census ZCTA gazetteer and return {zip5: (lat, lon)}.
+    # Columns are located by header name; header cells carry trailing blanks.
+    with urllib.request.urlopen(ZCTA_URL, timeout=120) as resp:
+        payload = resp.read()
+    centroids: dict[str, tuple[float, float]] = {}
+    with zipfile.ZipFile(io.BytesIO(payload)) as zf:
+        txt_name = next(n for n in zf.namelist() if n.lower().endswith(".txt"))
+        with zf.open(txt_name) as raw:
+            rows = io.TextIOWrapper(raw, encoding="latin-1")
+            header = [h.strip().upper() for h in next(rows).split("\t")]
+            zip_col = header.index("GEOID")
+            lat_col = header.index("INTPTLAT")
+            lon_col = header.index("INTPTLONG")
+            for line in rows:
+                fields = line.split("\t")
+                try:
+                    lat = float(fields[lat_col])
+                    lon = float(fields[lon_col])
+                except (IndexError, ValueError):
+                    continue
+                centroids[fields[zip_col].strip()] = (lat, lon)
+    return centroids
+
+
 def build_fcc_db(
     progress_cb: Callable[[str], None] | None = None
 ) -> None:
     """Download the FCC ULS amateur database and build the local SQLite cache.
 
     Downloads ``l_amat.zip`` from the FCC, extracts and parses ``HD.dat``,
-    ``EN.dat``, and ``LA.dat``, then writes a SQLite database at
-    :func:`fcc_db_path`.  Existing data is replaced atomically.
+    ``EN.dat``, and ``AM.dat``, then writes a SQLite database at
+    :func:`fcc_db_path`.  Each call is located at the center of its
+    licensee's ZIP code (Census ZCTA gazetteer, :data:`ZCTA_URL`), falling
+    back to the state centroid when the ZIP is unknown or the gazetteer
+    cannot be downloaded.  Existing data is replaced atomically.
 
     Parameters
     ----------
@@ -314,7 +351,7 @@ def build_fcc_db(
         # call → (name, city, state)
         call_info: dict[str, tuple[str, str, str]] = {}
         call_class: dict[str, str] = {}
-        call_latlon: dict[str, tuple[float, float]] = {}
+        call_zip: dict[str, str] = {}
 
         with zipfile.ZipFile(tmp_path) as zf:
             names = {n.upper(): n for n in zf.namelist()}
@@ -337,7 +374,7 @@ def build_fcc_db(
             # EN.dat — collect name, city, state for licensee entity records.
             # Fields (0-based): [3]=ebf(blank) [4]=call_sign [5]=entity_type
             #   [6]=licensee_id [7]=entity_name [8]=first_name [9]=mi
-            #   [10]=last_name [15]=street [16]=city [17]=state
+            #   [10]=last_name [15]=street [16]=city [17]=state [18]=zip_code
             en_name = names.get("EN.DAT")
             if en_name:
                 _progress("FCC DB: parsing EN.dat …")
@@ -363,6 +400,11 @@ def build_fcc_db(
                         else:
                             name = entity_name
                         call_info[call] = (name, city, state)
+                        if len(fields) > 18:
+                            # ZIP may be ZIP+4 ("275130000"); keep the 5 digits
+                            zip5 = fields[18].strip()[:5]
+                            if len(zip5) == 5 and zip5.isdigit():
+                                call_zip[call] = zip5
 
             _progress(f"FCC DB: {len(call_info):,} entity records found")
 
@@ -385,9 +427,18 @@ def build_fcc_db(
 
             _progress(f"FCC DB: {len(call_class):,} class records found")
 
-            # LA.dat in l_amat.zip is a "License Activity" table (cancellation
-            # notices, etc.), not a location table — no lat/lon data present.
-            _progress("FCC DB: no precise location data in l_amat (using state centroids)")
+        # LA.dat in l_amat.zip is a "License Activity" table (cancellation
+        # notices, etc.), not a location table, so locations come from the
+        # licensee ZIP code.  A failed gazetteer download is not fatal.
+        _progress("FCC DB: downloading Census ZIP code centroids …")
+        try:
+            zip_centroids = _download_zip_centroids()
+            _progress(f"FCC DB: {len(zip_centroids):,} ZIP code centroids loaded")
+        except Exception as exc:
+            zip_centroids = {}
+            _progress(
+                f"FCC DB: ZIP centroid download failed ({exc}); using state centroids"
+            )
 
         # ── write SQLite ──────────────────────────────────────────────────────
         _progress("FCC DB: writing database …")
@@ -402,9 +453,12 @@ def build_fcc_db(
             conn.execute("CREATE INDEX IF NOT EXISTS idx_call ON callsigns (call)")
 
             rows: list[tuple[str, float, float, str, str, str, str]] = []
+            zip_located = 0
             for call, (name, city, state) in call_info.items():
-                if call in call_latlon:
-                    lat, lon = call_latlon[call]
+                zip_latlon = zip_centroids.get(call_zip.get(call, ""))
+                if zip_latlon is not None:
+                    lat, lon = zip_latlon
+                    zip_located += 1
                 else:
                     centroid = _US_STATE_CENTROIDS.get(state)
                     if centroid is None:
@@ -421,7 +475,10 @@ def build_fcc_db(
 
         tmp_db.replace(dest)
         clear_lookup_cache()
-        _progress(f"FCC DB: done — {len(rows):,} callsigns indexed.")
+        _progress(
+            f"FCC DB: done — {len(rows):,} callsigns indexed, "
+            f"{zip_located:,} located by ZIP code."
+        )
 
     finally:
         try:

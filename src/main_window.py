@@ -18,10 +18,10 @@ from datetime import datetime, timezone
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QApplication,
     QGroupBox, QFormLayout, QLabel, QRadioButton, QButtonGroup,
-    QTableWidget, QTableWidgetItem, QHeaderView, QToolBar, QSizePolicy,
+    QTableWidget, QTableWidgetItem, QHeaderView, QToolBar, QSizePolicy, QToolTip,
 )
 from PyQt6.QtCore import pyqtSignal, Qt, QTimer
-from PyQt6.QtGui import QAction, QFontDatabase, QKeySequence
+from PyQt6.QtGui import QAction, QCursor, QFontDatabase, QKeySequence
 
 from version import __version__
 
@@ -104,6 +104,9 @@ class MainWindow(QMainWindow):
         Spot row double-clicked → :meth:`~DXSpotter._on_spot_activated`.
     settings_requested : pyqtSignal()
         Preferences menu item chosen → :meth:`~DXSpotter._open_settings`.
+    telnet_info_requested : pyqtSignal(int)
+        Right-click on a T1-T4 status-bar label (carries the cluster index)
+        → :meth:`~DXSpotter._show_telnet_info`.
     """
 
     new_spot          = pyqtSignal(dict)   # MQTT/WSJT-X thread → table (thread-safe)
@@ -115,6 +118,7 @@ class MainWindow(QMainWindow):
     spot_activated     = pyqtSignal(dict) # double-click on spot row → DXSpotter
     settings_requested = pyqtSignal()     # Preferences → DXSpotter
     reload_log_requested = pyqtSignal()   # File → Reload Log → DXSpotter
+    telnet_info_requested = pyqtSignal(int)  # right-click T1-T4 label → DXSpotter
 
     def __init__(self, initial_args: argparse.Namespace,
                  initial_criterion: str = 'mixed',
@@ -188,6 +192,12 @@ class MainWindow(QMainWindow):
         self._sb_pskr.setStyleSheet("padding: 0 6px; color: #888888;")
         self._sb_wsjt.setStyleSheet("padding: 0 6px;")
         self._sb_telnet = {1: self._sb_t1, 2: self._sb_t2, 3: self._sb_t3, 4: self._sb_t4}
+        # Right-click on a T1-T4 label asks DXSpotter for that cluster's details
+        for index, label in self._sb_telnet.items():
+            label.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            label.customContextMenuRequested.connect(
+                lambda _pos, i=index: self.telnet_info_requested.emit(i)
+            )
 
         # Rig-control indicator — pinned to the LEFT side of the status bar.
         self._sb_rig = QLabel("Rig: off")
@@ -730,3 +740,21 @@ class MainWindow(QMainWindow):
             return
         label.setStyleSheet(f"padding: 0 6px; color: {color};")
         label.setText(text)
+
+    def show_telnet_info(self, index: int, html: str) -> None:
+        """Show DX cluster details in a tooltip at the mouse pointer.
+
+        The tooltip stays up while the pointer remains over the cluster's
+        status-bar label.
+
+        Parameters
+        ----------
+        index : int
+            Cluster index: ``1``-``4`` for T1-T4.
+        html : str
+            Rich-text tooltip body.
+        """
+        label = self._sb_telnet.get(index)
+        if label is None:
+            return
+        QToolTip.showText(QCursor.pos(), html, label, label.rect(), 30_000)

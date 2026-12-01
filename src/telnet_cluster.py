@@ -43,7 +43,8 @@ import re
 import socket
 import threading
 import time
-from typing import Callable
+from collections import deque
+from collections.abc import Callable
 
 # Standard format: "DX de <spotter>: <freq> <dx_call> <comment>"
 # Groups: (spotter_call, freq_kHz, dx_call, comment)
@@ -166,6 +167,10 @@ _SSB_SEGMENTS: tuple[tuple[float, float], ...] = (
     (144200.0, 148000.0),
 )
 
+# Number of most recent lines received from the node kept for the status-bar
+# tooltip (see TelnetCluster.recent_lines)
+_RECENT_LINE_COUNT: int = 16
+
 # Type alias for the spot callback
 SpotCallback = Callable[[dict], None]
 
@@ -277,6 +282,9 @@ class TelnetCluster(threading.Thread):
         self._stop_event = threading.Event()
         self._sock: socket.socket | None = None
         self._connected: bool = False
+        # (unix_time, line) pairs; appended by this thread, read by the GUI
+        self._recent_lines: deque[tuple[float, str]] = deque(maxlen=_RECENT_LINE_COUNT)
+        self._recent_lock = threading.Lock()
 
     @staticmethod
     def _login_callsign(callsign: str, index: int) -> str:
@@ -295,6 +303,41 @@ class TelnetCluster(threading.Thread):
     def connected(self) -> bool:
         """``True`` when a TCP session with the cluster is currently active."""
         return self._connected
+
+    @property
+    def host(self) -> str:
+        """Hostname or IP address of the cluster node."""
+        return self._host
+
+    @property
+    def port(self) -> int:
+        """TCP port of the cluster node."""
+        return self._port
+
+    @property
+    def login_callsign(self) -> str:
+        """Callsign (with SSID) sent to the node at login."""
+        return self._callsign
+
+    @property
+    def command(self) -> str:
+        """Command sent after login (e.g. ``'sh/dx/50'``); empty if none."""
+        return self._command
+
+    def recent_lines(self) -> list[tuple[float, str]]:
+        """Return the most recent lines received from the node.
+
+        Safe to call from the Qt main thread while the cluster thread is
+        receiving.
+
+        Returns
+        -------
+        list of tuple of (float, str)
+            Up to ``_RECENT_LINE_COUNT`` ``(unix_time, line)`` pairs, oldest
+            first.  Empty if nothing has been received yet.
+        """
+        with self._recent_lock:
+            return list(self._recent_lines)
 
     def stop(self) -> None:
         """Signal the thread to stop and disconnect immediately.
@@ -333,9 +376,7 @@ class TelnetCluster(threading.Thread):
 
     def _connect_and_run(self) -> None:
         # Open TCP connection, log in with callsign, and stream spot lines.
-        print(
-            f"Telnet cluster {self._index}: " f"connecting to {self._host}:{self._port}"
-        )
+        print(f"Telnet cluster {self._index}: connecting to {self._host}:{self._port}")
         with socket.create_connection((self._host, self._port), timeout=15.0) as sock:
             self._sock = sock
             try:
@@ -360,7 +401,7 @@ class TelnetCluster(threading.Thread):
                 while not self._stop_event.is_set():
                     try:
                         chunk = sock.recv(4096)
-                    except socket.timeout:
+                    except TimeoutError:
                         # Send keepalive to detect stale connections
                         try:
                             sock.sendall(b"\r\n")
@@ -369,8 +410,7 @@ class TelnetCluster(threading.Thread):
                         continue
                     if not chunk:
                         print(
-                            f"Telnet cluster {self._index}: "
-                            f"connection closed by server"
+                            f"Telnet cluster {self._index}: connection closed by server"
                         )
                         break
                     buf += _strip_iac(chunk)
@@ -378,6 +418,8 @@ class TelnetCluster(threading.Thread):
                         line_bytes, buf = buf.split(b"\n", 1)
                         line = line_bytes.decode("ascii", errors="replace").rstrip("\r")
                         if line:
+                            with self._recent_lock:
+                                self._recent_lines.append((time.time(), line))
                             self._process_line(line, host_index=self._index)
             finally:
                 self._connected = False

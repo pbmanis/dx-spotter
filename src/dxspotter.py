@@ -6,6 +6,7 @@ ADIF / RumLogNG contact log.  Application entry point is :func:`main`.
 """
 
 import argparse
+import html
 import signal
 import sys
 import threading
@@ -962,6 +963,49 @@ class DXSpotter:
                     index, f"T{index}: {CONNECTING}", ok=False
                 )
 
+    def _show_telnet_info(self, index: int) -> None:
+        # Build the right-click tooltip for status-bar label T<index>: address,
+        # login, state, post-login command, and the latest lines from the node.
+        if self.window is None:
+            return
+        cluster = {
+            1: self._telnet1,
+            2: self._telnet2,
+            3: self._telnet3,
+            4: self._telnet4,
+        }.get(index)
+        if cluster is None:
+            host = getattr(self._config, f"telnet{index}_host", "")
+            port = getattr(self._config, f"telnet{index}_port", 0)
+            rows = [
+                f"Address: {html.escape(host or '(not set)')}:{port}",
+                "Status: disabled",
+            ]
+            recent: list[tuple[float, str]] = []
+        else:
+            status = "connected" if cluster.connected else "connecting…"
+            rows = [
+                f"Address: {html.escape(cluster.host)}:{cluster.port}",
+                f"Login: {html.escape(cluster.login_callsign)}",
+                f"Status: {status}",
+                f"Command: {html.escape(cluster.command or '(none)')}",
+            ]
+            recent = cluster.recent_lines()
+        if recent:
+            last_time = recent[-1][0]
+            age_secs = int(time.time() - last_time)
+            last_utc = time.strftime("%H:%M:%SZ", time.gmtime(last_time))
+            rows.append(f"Last received: {last_utc} ({age_secs} s ago)")
+            lines = "\n".join(html.escape(line) for _, line in recent)
+            response = f"<pre>{lines}</pre>"
+        else:
+            rows.append("Last received: (nothing yet)")
+            response = ""
+        body = "<br>".join(rows)
+        self.window.show_telnet_info(
+            index, f"<b>T{index} — DX Cluster</b><br>{body}{response}"
+        )
+
     def _on_wsjt_heartbeat(self) -> None:
         """Called from the WSJT-X listener thread on first packet and each incoming Heartbeat."""
         self._last_wsjt_heartbeat = time.time()
@@ -1328,6 +1372,7 @@ class DXSpotter:
         self.window.spot_activated.connect(self._on_spot_activated)
         self.window.settings_requested.connect(self._open_settings)
         self.window.reload_log_requested.connect(self._reload_log)
+        self.window.telnet_info_requested.connect(self._show_telnet_info)
         self.window._spot_table.spots_expired.connect(self._on_spots_expired)
         self.window.restyle_spots(self.adif_log, self._criterion)
         self.window.set_max_spot_age(cfg.max_spot_age)

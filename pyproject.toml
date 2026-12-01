@@ -32,6 +32,7 @@ dependencies = [
     "pyqt6>=6.11.0; sys_platform != 'linux'",
     "black>=26.5.1",
     "pillow>=12.2.0",
+    "ruff>=0.17.6",
 ]
 
 [project.scripts]
@@ -52,6 +53,7 @@ dev = [
     "pillow>=12.2.0",
     "pyinstaller>=6.21.0",
     "pytest>=9.1.1",
+    "ruff>=0.17.6",
     "sphinx>=8.0",
     "sphinx-autodoc-typehints>=3.11.0",
     "sphinx-rtd-theme>=3.1.0",
