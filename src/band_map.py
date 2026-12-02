@@ -17,6 +17,7 @@ existing :meth:`~dxspotter.DXSpotter._on_spot_activated` routing
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import time
 from typing import TYPE_CHECKING
 
@@ -31,7 +32,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from spot_window import DataFilter
+from spot_window import DataFilter, snr_text, snr_value
 
 if TYPE_CHECKING:
     from adif_log import ADIFLog
@@ -605,10 +606,9 @@ class BandMap(QWidget):
 
         for spot in band_spots:
             freq_khz = spot["abs_freq_hz"] / 1000.0
-            try:
-                snr = float(str(spot.get("rp", "0")).lstrip("+"))
-            except ValueError:
-                snr = 0.0
+            snr = snr_value(spot.get("rp", math.nan))
+            if math.isnan(snr):
+                snr = 0.0  # no SNR: bar drawn at 0 dB
             mode = spot.get("md", "").upper()
             call = spot["call"]
             color = _MODE_COLORS.get(mode, _DEFAULT_COLOR)
@@ -763,13 +763,13 @@ class BandMap(QWidget):
         call = spot.get("call", "")
         freq_khz = spot.get("abs_freq_hz", 0) / 1000.0
         mode = spot.get("md", "")
-        rp = str(spot.get("rp", "")).strip()
+        rp = snr_text(spot.get("rp", math.nan))
         country = spot.get("country", "")
         detail = f"{freq_khz:.1f} kHz"
         if mode:
             detail += f"  {mode}"
         if rp:
-            detail += f"  {rp} dB"
+            detail += f"  {rp}"
         lines = [call, detail]
         if country:
             lines.append(country)

@@ -7,6 +7,7 @@ ADIF / RumLogNG contact log.  Application entry point is :func:`main`.
 
 import argparse
 import html
+import math
 import signal
 import sys
 import threading
@@ -20,17 +21,18 @@ from pyhamtools.locator import calculate_distance as qth_distance
 from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
-from adif_log import ADIFLog
+from adif_log import ADIFLog, read_qso_records
 from appconfig import AppConfig, config_path, load_config, save_config
 from callsign_corrections import correct_entity
 from commander_client import CommanderClient, is_available as commander_available
 import cty_cache
 import fcc_db
+from grayline_view import GraylineView
 from main_window import MainWindow, make_app_icon
 from mqtt_listener import MqttListener
 from rigctld_client import RigctldClient, is_available as rigctld_available
 from settings_dialog import SettingsDialog
-from spot_window import DataFilter
+from spot_window import DataFilter, snr_value
 from telnet_cluster import TelnetCluster
 from wsjtx_listener import WsjtxListener, freq_to_band
 
@@ -139,6 +141,7 @@ class DXSpotter:
         self.topic: str | None = None
         self.my_grid: str = "FM05kw"
         self.window: MainWindow | None = None
+        self._grayline_view: GraylineView | None = None
         self.adif_log: ADIFLog | None = None
         self.wsjt_listener: WsjtxListener | None = None
         self._telnet1: TelnetCluster | None = None
@@ -367,6 +370,8 @@ class DXSpotter:
             self.telnet3_counter = 0
             self.telnet4_counter = 0
             self._psk_call_times.clear()
+            if self.wsjt_listener is not None:
+                self.wsjt_listener.reset_call_times()
             if self.window is not None:
                 self.window.clear_table()
 
@@ -401,6 +406,8 @@ class DXSpotter:
                     on_call_busy=self._on_call_busy,
                     on_call_active=self._on_call_active,
                     on_heartbeat=self._on_wsjt_heartbeat,
+                    on_decode=self._on_wsjt_decode,
+                    mcast_addr=self._config.udp_address,
                     reshow_secs=self._config.wsjt_reshow_secs,
                 )
                 self.wsjt_listener.start()
@@ -425,6 +432,8 @@ class DXSpotter:
                 show_skimmers=self.args.enable_skimmer_spots,
             )
         )
+        if self._grayline_view is not None:
+            self._grayline_view.set_max_range(self.args.range)
 
     def _restart(self) -> None:
         """Clear the table and re-subscribe to the current topic."""
@@ -435,6 +444,8 @@ class DXSpotter:
         self.telnet3_counter = 0
         self.telnet4_counter = 0
         self._psk_call_times.clear()
+        if self.wsjt_listener is not None:
+            self.wsjt_listener.reset_call_times()
         if self.window is not None:
             self.window.clear_table()
         if self._mqtt_listener is not None and self.topic:
@@ -513,6 +524,14 @@ class DXSpotter:
         rx_grids = self._config.rx_grid_prefixes
         if rx_grids and not any(payload["rl"].startswith(g) for g in rx_grids):
             return
+
+        # Every report that passes the filters goes to the SNR history, even
+        # when the reshow gate below keeps it out of the table.  RX only: a TX
+        # report is how the reporter hears this station, not the reverse.
+        if direction == "RX" and isinstance(payload["rp"], (int, float)):
+            self._emit_snr_report(
+                call, payload["b"], int(payload["rp"]), payload["t"], "psk"
+            )
 
         now = time.time()
         if now - self._psk_call_times.get(call, 0.0) < self._config.pskr_reshow_secs:
@@ -724,6 +743,10 @@ class DXSpotter:
                 f"{freq_hz / 1000:.1f} kHz | {mode:5} | {band:4} | "
                 f"{raw['rc']:10}"
             )
+
+        cluster_snr = snr_value(raw["rp"])  # NaN: the spot carries no SNR
+        if not math.isnan(cluster_snr):
+            self._emit_snr_report(call, band, int(cluster_snr), unix_time, "cluster")
 
         if self.window is not None:
             self.window.new_spot.emit(
@@ -1041,6 +1064,18 @@ class DXSpotter:
         """Called from WSJT-X listener thread when a station resumes calling CQ."""
         if self.window is not None:
             self.window.call_active.emit(call)
+
+    def _on_wsjt_decode(self, call: str, band: str, snr: int, unix_time: float) -> None:
+        # Called from the WSJT-X listener thread for every decode of a station;
+        # forwards it to the SNR history and the spot table's SNR column.
+        self._emit_snr_report(call, band, snr, unix_time, "wsjt")
+
+    def _emit_snr_report(
+        self, call: str, band: str, snr: int, unix_time: float, source: str
+    ) -> None:
+        # Forward one SNR report to the main-thread SNR history (thread-safe signal).
+        if self.window is not None:
+            self.window.snr_report.emit(call, band, snr, float(unix_time), source)
 
     def _activate_rig_spot(self, spot_data: dict) -> None:
         # QSY the rig to a CW/SSB spot via the active rig-control backend.
@@ -1380,6 +1415,15 @@ class DXSpotter:
         self.window.set_log_info(self._log_info_text(cfg, self.adif_log))
         self.window.set_station_info(self.args.call or "", self.my_grid)
         self.window.update_paper_only_list(self._build_paper_only_list(self.adif_log))
+        self._grayline_view = GraylineView(
+            self.my_grid,
+            log_loader=lambda: read_qso_records(self._config),
+            spots_provider=self.window.visible_spots,
+            snr_history_provider=self.window.snr_history,
+            callinfo=self.cinfo,
+        )
+        self._grayline_view.set_max_range(self.args.range)
+        self.window.set_grayline_view(self._grayline_view)
         self.window.show()
 
         if _first_run:
@@ -1437,6 +1481,7 @@ class DXSpotter:
                 on_call_busy=self._on_call_busy,
                 on_call_active=self._on_call_active,
                 on_heartbeat=self._on_wsjt_heartbeat,
+                on_decode=self._on_wsjt_decode,
                 mcast_addr=cfg.udp_address,
                 reshow_secs=cfg.wsjt_reshow_secs,
             )
@@ -1572,6 +1617,8 @@ class DXSpotter:
         self.window.restyle_spots(self.adif_log, self._criterion)
         self.window.set_log_info(self._log_info_text(cfg, self.adif_log))
         self.window.update_paper_only_list(self._build_paper_only_list(self.adif_log))
+        if self._grayline_view is not None:
+            self._grayline_view.invalidate_log()
         src = "RumLogNG" if cfg.log_source == "rumlogng" else cfg.adif_path
         print(f"Log reloaded: {src}")
 
@@ -1588,6 +1635,8 @@ class DXSpotter:
         except Exception as exc:
             print(f"Error: could not reload country lookup from {cty_path}: {exc}")
             self.cinfo = None
+        if self._grayline_view is not None:
+            self._grayline_view.set_callinfo(self.cinfo)
 
     def _start_fcc_update(self) -> None:
         # Start a background FCC database build if one is not already running.
@@ -1681,6 +1730,8 @@ class DXSpotter:
         self.my_grid = dlg.my_grid
         cfg.my_grid = dlg.my_grid
         self.window.set_station_info(self.args.call or "", self.my_grid)
+        if self._grayline_view is not None:
+            self._grayline_view.set_center_grid(self.my_grid)
         cfg.rx_grid_prefixes = dlg.rx_grid_prefixes
         cfg.wsjt_reshow_secs = dlg.wsjt_reshow_secs
         cfg.wsjt_no_spot_mins = dlg.wsjt_no_spot_mins
@@ -1848,6 +1899,8 @@ class DXSpotter:
             self.window.update_paper_only_list(
                 self._build_paper_only_list(self.adif_log)
             )
+            if self._grayline_view is not None:
+                self._grayline_view.invalidate_log()
             src_label = "RumLogNG" if new_source == "rumlogng" else f"ADIF: {new_adif}"
             print(f"Log source changed → {src_label}")
 

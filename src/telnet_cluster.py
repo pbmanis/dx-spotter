@@ -30,7 +30,8 @@ e.g.::
 
     DX de JI1IZS/     3500.0  JI1IZS/2     WWFF JAFF-0262    1201Z
 
-When no SNR is present in the comment, ``rp`` is set to ``'0'``.
+When no SNR is present in the comment, ``rp`` is set to NaN (``0`` is a
+valid SNR, e.g. from a skimmer).
 Mode is extracted from the comment first; if not found, it is inferred from
 the frequency using IARU band plans.  Trailing control characters (e.g. the
 terminal-bell ``\\x07`` some nodes append to alert spots) are stripped from
@@ -39,6 +40,7 @@ the comment.
 
 from __future__ import annotations
 
+import math
 import re
 import socket
 import threading
@@ -54,10 +56,11 @@ _SPOT_RE = re.compile(
 )
 
 # Alternate format: "<freq>  <dx_call>  <DD-Mon-YYYY>  <HHMMZ>  <comment>  <<spotter>>"
+# The day may be one digit (e.g. "1-Dec-2026" from W3LPL in sh/dx output).
 # Groups: (freq_kHz, dx_call, comment, spotter_call)
 _SPOT_RE_ALT = re.compile(
     r"^\s*([\d.]+)\s+([A-Z0-9/]+)\s+"
-    r"\d{2}-[A-Za-z]{3}-\d{4}\s+\d{4}[Zz]\s*(.*?)\s*<([A-Z0-9/\-#]+)>\s*$",
+    r"\d{1,2}-[A-Za-z]{3}-\d{4}\s+\d{4}[Zz]\s*(.*?)\s*<([A-Z0-9/\-#]+)>\s*$",
     re.IGNORECASE,
 )
 
@@ -233,7 +236,8 @@ class TelnetCluster(threading.Thread):
     on_spot : SpotCallback
         Callable invoked for each parsed spot from the background thread.
         Receives a dict with keys ``call``, ``rc``, ``rl``, ``abs_freq_hz``,
-        ``rp``, ``md``, ``unix_time``, and ``comment``.  Must be thread-safe
+        ``rp`` (SNR string, NaN if none), ``md``, ``unix_time``, and
+        ``comment``.  Must be thread-safe
         — implementations should use Qt signals, not direct widget updates.
     index : int, optional
         Connection index (1 or 2); used in log messages.
@@ -505,7 +509,7 @@ class TelnetCluster(threading.Thread):
             return
 
         snr_m = _SNR_RE.search(comment)
-        rp = snr_m.group(1) if snr_m else "0"
+        rp: str | float = snr_m.group(1) if snr_m else math.nan
 
         # Mode: keyword from comment first, then frequency-based inference
         mode = ""

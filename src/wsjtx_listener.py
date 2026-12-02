@@ -43,6 +43,9 @@ from typing import Callable
 
 _CALL_RE = re.compile(r'^[A-Z0-9]{1,3}\d[A-Z0-9]{0,3}[A-Z](?:/[A-Z0-9]+)?$')
 _GRID_RE = re.compile(r'^[A-R]{2}\d{2}([a-x]{2})?$', re.IGNORECASE)
+# Message tokens that match _GRID_RE but are not locators (RR73 = "roger, 73",
+# which would place the station near the North Pole).
+NOT_GRIDS: frozenset[str] = frozenset({'RR73'})
 
 
 def _looks_like_call(s: str) -> bool:
@@ -52,8 +55,9 @@ def _looks_like_call(s: str) -> bool:
 
 
 def _looks_like_grid(s: str) -> bool:
-    # Heuristic Maidenhead locator check against _GRID_RE (4- or 6-char form).
-    return bool(_GRID_RE.match(s))
+    # Heuristic Maidenhead locator check against _GRID_RE (4- or 6-char form),
+    # excluding message tokens such as RR73 that only look like locators.
+    return bool(_GRID_RE.match(s)) and s.upper() not in NOT_GRIDS
 
 
 def freq_to_band(freq_hz: int) -> str:
@@ -165,6 +169,9 @@ SpotCallback = Callable[[str, str, int, int, str, str, float, str, float, int, s
 BusyCallback = Callable[[str], None]
 # Signature: () -> None  — called on first packet and on each incoming Heartbeat (type 0)
 HeartbeatCallback = Callable[[], None]
+# Signature: (dx_call, band, snr, unix_time) -> None  — called for every decode,
+# including those suppressed by the reshow gate
+DecodeCallback = Callable[[str, str, int, float], None]
 
 
 class WsjtxListener:
@@ -197,6 +204,7 @@ class WsjtxListener:
                  on_call_busy: BusyCallback | None = None,
                  on_call_active: BusyCallback | None = None,
                  on_heartbeat: 'HeartbeatCallback | None' = None,
+                 on_decode: DecodeCallback | None = None,
                  mcast_addr: str = '224.0.0.1',
                  reshow_secs: int = 300) -> None:
         """Initialize the listener; call :meth:`start` to begin receiving packets.
@@ -224,12 +232,18 @@ class WsjtxListener:
         on_heartbeat : HeartbeatCallback or None, optional
             Called on the first received packet and on each incoming Heartbeat
             (type 0).  Signature: ``() → None``.
+        on_decode : DecodeCallback or None, optional
+            Called (on the listener thread) for every decode of a spottable
+            station once the band is known, including decodes suppressed by
+            the rate-limiting gate, so the latest SNR can be shown.
+            Signature: ``(dx_call, band, snr, unix_time) → None``.
         mcast_addr : str, optional
             Multicast group address to join on the receive socket.  Defaults to
             ``'224.0.0.1'`` (standard WSJT-X multicast address).
         reshow_secs : int, optional
             Minimum seconds between successive spot-table entries for the same
-            callsign (rate-limiting gate).  Default is ``300`` (5 minutes).
+            callsign, message kind and band (rate-limiting gate).  Default is
+            ``300`` (5 minutes).
         """
         self.port = port
         self.my_call = my_call.upper() if my_call else None
@@ -237,6 +251,7 @@ class WsjtxListener:
         self.on_call_busy = on_call_busy
         self.on_call_active = on_call_active
         self.on_heartbeat = on_heartbeat
+        self.on_decode = on_decode
         self._mcast_addr = mcast_addr
         self._reshow_secs = reshow_secs
         self._dial_freq = 0
@@ -486,9 +501,11 @@ class WsjtxListener:
     def reset_call_times(self) -> None:
         """Clear the rate-limiting gate so all decoded calls can re-appear.
 
-        :attr:`_call_times` maps each callsign to the Unix timestamp of the
-        last time it was forwarded to the spot table.  Clearing it means every
-        callsign will appear on the next decode regardless of ``reshow_secs``.
+        :attr:`_call_times` maps each ``call|kind|band`` key to the Unix
+        timestamp of the last time it was forwarded to the spot table.
+        Clearing it means every callsign will appear on the next decode
+        regardless of ``reshow_secs``; call it whenever the spot table is
+        cleared.
         """
         self._call_times.clear()
 
@@ -718,15 +735,19 @@ class WsjtxListener:
                     return   # can't compute band — skip spot table emission
 
                 now = time.time()
-                gate_key = f"{dx_call}|{kind}"   # gate each message kind separately
-                if now - self._call_times.get(gate_key, 0.0) < self._reshow_secs:
-                    return   # suppress table update; latest decode already saved
-                self._call_times[gate_key] = now
-
                 freq_hz   = self._dial_freq + df
                 band      = freq_to_band(freq_hz)
                 midnight  = now - (now % 86400)
                 unix_time = midnight + ms / 1000.0
+                # every decode reports its SNR, even when gated below
+                if self.on_decode is not None:
+                    self.on_decode(dx_call, band, snr, unix_time)
+                # gate each message kind on each band separately
+                gate_key = f"{dx_call}|{kind}|{band}"
+                if now - self._call_times.get(gate_key, 0.0) < self._reshow_secs:
+                    return   # suppress table update; latest decode already saved
+                self._call_times[gate_key] = now
+
                 self.on_spot(dx_call, dx_grid, snr, df, mode, band, unix_time, msg, delta_t, freq_hz, kind)
 
             else:

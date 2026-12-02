@@ -9,8 +9,8 @@ Module-level constants
 ----------------------
 COLUMNS : list[str]
     Ordered list of column header strings for the spot table.
-SPOT_AGE_COL, QSL_COL, CALL_COL : int
-    Pre-computed column indices for the Age, QSL, and DX Call columns.
+SPOT_AGE_COL, QSL_COL, CALL_COL, DX_GRID_COL : int
+    Pre-computed column indices for the Age, QSL, DX Call, and DX Grid columns.
 AWARD_COLORS : dict[str, tuple[str, str]]
     Maps award status → ``(background_hex, foreground_hex)`` color pairs.
 _US_CANADA_AK_HI_DXCC : frozenset[int]
@@ -24,11 +24,13 @@ _MAINLAND_US_DXCC : int
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import os
 import re
 import time
 from typing import TYPE_CHECKING
 
+from pyhamtools.locator import calculate_distance as qth_distance
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QMenu, QTableWidget, QTableWidgetItem, QAbstractItemView,
 )
@@ -36,6 +38,7 @@ from PyQt6.QtCore import QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QFontDatabase, QIcon, QPixmap
 
 import fcc_db
+from wsjtx_listener import NOT_GRIDS
 
 if TYPE_CHECKING:
     from adif_log import ADIFLog
@@ -55,8 +58,10 @@ _MAINLAND_US_DXCC: int = 291
 SPOT_AGE_COL = COLUMNS.index("Spot Age")
 QSL_COL      = COLUMNS.index("QSL")
 CALL_COL     = COLUMNS.index("DX Call")
+DX_GRID_COL  = COLUMNS.index("DX Grid")
 ENTITY_COL   = COLUMNS.index("Entity")
 REPORTER_COL = COLUMNS.index("Reporter")
+RPTR_GRID_COL = COLUMNS.index("Rptr Grid")
 TIME_COL     = COLUMNS.index("Time")
 SNR_COL      = COLUMNS.index("SNR")
 
@@ -76,7 +81,7 @@ _LAPTOP_COLS: frozenset[str] = frozenset(
 )
 
 # 3-state award color scheme
-# confirmed = grey (already in the log for this award)
+# confirmed = gray (already in the log for this award)
 # worked    = orange (QSO in log, need confirmation)
 # new       = red (never worked, needed for award)
 AWARD_COLORS: dict[str, tuple[str, str]] = {
@@ -208,6 +213,43 @@ class DataFilter:
         return False
 
 
+def snr_value(rp: str | float) -> float:
+    """Return a spot's reported SNR as a number.
+
+    Parameters
+    ----------
+    rp : str or float
+        The spot's ``rp`` field: a signed number string (e.g. ``'+5'``), a
+        number, or NaN (a cluster spot without an SNR).
+
+    Returns
+    -------
+    float
+        The SNR in dB, or NaN if the spot has no SNR (or it is not a number,
+        e.g. ``'N/A'``).
+    """
+    try:
+        return float(str(rp).replace('+', ''))
+    except ValueError:
+        return math.nan
+
+
+def snr_text(rp: str | float) -> str:
+    """Return a spot's SNR for display.
+
+    Parameters
+    ----------
+    rp : str or float
+        The spot's ``rp`` field (see :func:`snr_value`).
+
+    Returns
+    -------
+    str
+        ``'<rp> dB'``, or ``''`` if the spot has no SNR.
+    """
+    return '' if math.isnan(snr_value(rp)) else f"{rp} dB"
+
+
 def _format_age(seconds: int) -> str:
     if seconds < 60:
         return f"{seconds}s"
@@ -216,6 +258,24 @@ def _format_age(seconds: int) -> str:
         return f"{m}m {s:02d}s"
     h, rem = divmod(seconds, 3600)
     return f"{h}h {rem // 60:02d}m"
+
+
+# Spot sources whose gridless spots take the call's earlier grid from the
+# table (cluster spots carry no grid and no distance).
+_GRID_LOOKBACK_SOURCES: frozenset[str] = frozenset({'wsjt', 'psk'})
+
+
+def _with_earlier_grid(spot: dict, grid: str) -> dict:
+    # Copy of a gridless WSJT-X or PSK Reporter spot with the call's earlier
+    # grid and the distance from it to the reporter; the spot itself if the
+    # earlier grid is empty or invalid.
+    if not grid:
+        return spot
+    try:
+        distance: int = int(qth_distance(grid, spot['rl']))
+    except (ValueError, KeyError):
+        return spot
+    return {**spot, 'loc': grid, 'distance': distance}
 
 
 def _fmt_date(d: str) -> str:
@@ -486,6 +546,72 @@ class SpotTable(QWidget):
                     cell.setBackground(bg)
                     cell.setForeground(fg)
 
+    def update_snr(self, call: str, band: str, snr: int) -> None:
+        """Show the latest WSJT-X SNR report in this call's WSJT-X row.
+
+        Repeat WSJT-X decodes within the reshow interval do not replace the
+        row, so without this the row (and the grayline map, which reads the
+        row) would keep the SNR of the first decode.  Rows from other sources
+        or other bands are left unchanged.
+
+        Parameters
+        ----------
+        call : str
+            Callsign of the decoded station.
+        band : str
+            Band of the decode (e.g. ``'20m'``).
+        snr : int
+            Decoded signal-to-noise ratio in dB.
+        """
+        for row in range(self.table.rowCount()):
+            call_item = self.table.item(row, CALL_COL)
+            if call_item is None or call_item.text() != call:
+                continue
+            spot = call_item.data(_SPOT_ROLE)
+            snr_item = self.table.item(row, SNR_COL)
+            if (snr_item is None or not isinstance(spot, dict)
+                    or spot.get('source') != 'wsjt' or spot.get('b') != band):
+                return
+            # Both items are held before either is changed: with sorting on,
+            # a new SNR value can move the row.
+            rp = f"{snr:+d}"
+            call_item.setData(_SPOT_ROLE, {**spot, 'rp': rp})
+            snr_item.setText(f"{rp} dB")
+            snr_item.setData(Qt.ItemDataRole.UserRole, float(snr))
+            return
+
+    def visible_spots(self) -> list[dict]:
+        """Return the spots in the rows currently shown (after all filters).
+
+        Returns
+        -------
+        list of dict
+            One dict per shown row, top to bottom: the spot-action fields
+            (``call``, ``md``, ``b``, ``unix_time``, ``rp``, ``loc``,
+            ``source``, ...) plus ``rc`` (reporter callsign), ``rl``
+            (reporter grid, empty if unknown) and ``color`` (the row's
+            background color as ``'#rrggbb'``, including dimming).
+        """
+        spots: list[dict] = []
+        for row in range(self.table.rowCount()):
+            if self.table.isRowHidden(row):
+                continue
+            call_item = self.table.item(row, CALL_COL)
+            grid_item = self.table.item(row, RPTR_GRID_COL)
+            if call_item is None:
+                continue
+            spot = call_item.data(_SPOT_ROLE)
+            info = call_item.data(Qt.ItemDataRole.UserRole)
+            if not isinstance(spot, dict) or not isinstance(info, dict):
+                continue
+            spots.append({
+                **spot,
+                'rc': info.get('reporter', ''),
+                'rl': grid_item.text() if grid_item is not None else '',
+                'color': call_item.background().color().name(),
+            })
+        return spots
+
     def set_adif_log(self, adif_log: 'ADIFLog | None') -> None:
         """Replace the contact log used for award-status coloring.
 
@@ -649,6 +775,10 @@ class SpotTable(QWidget):
         band = spot.get('b', '')
         mode = spot.get('md', '')
         call = spot['call']
+        # A message token such as RR73 reported as the DX grid (from any
+        # source) is not a location: show no grid and no distance
+        if spot['loc'].upper() in NOT_GRIDS:
+            spot = {**spot, 'loc': '', 'distance': 0}
 
         adif = self._adif_log
         criterion = self._criterion
@@ -676,7 +806,9 @@ class SpotTable(QWidget):
         fg = QColor(fg_hex)
 
         # Remove existing row for this call so it reappears at the top,
-        # carrying over the WSJT-X message kinds seen for it so far
+        # carrying over the WSJT-X message kinds seen for it so far and, for a
+        # WSJT-X or PSK Reporter spot without a grid (e.g. "... RR73"), the
+        # grid the call reported earlier
         kinds: set[str] = set(spot.get('kinds', set()))
         for r in range(self.table.rowCount() - 1, -1, -1):
             existing = self.table.item(r, CALL_COL)
@@ -684,6 +816,8 @@ class SpotTable(QWidget):
                 old_data = existing.data(Qt.ItemDataRole.UserRole)
                 if isinstance(old_data, dict):
                     kinds |= old_data.get('kinds', set())
+                if spot.get('source') in _GRID_LOOKBACK_SOURCES and not spot['loc']:
+                    spot = _with_earlier_grid(spot, self.table.item(r, DX_GRID_COL).text())
                 self.table.removeRow(r)
 
         self.table.insertRow(0)
@@ -706,7 +840,7 @@ class SpotTable(QWidget):
 
         values = [
             spot['call'],                                                    # DX Call
-            f"{spot['rp']} dB",                                              # SNR
+            snr_text(spot['rp']),                                            # SNR
             country_display,                                                 # Entity
             spot['loc'][:6],                                                 # DX Grid
             ts[-8:] if self._laptop_mode else ts,                           # Time
@@ -722,10 +856,9 @@ class SpotTable(QWidget):
             qsl_text,                                                        # QSL
         ]
 
-        try:
-            snr_val = float(str(spot['rp']).replace('+', ''))
-        except (ValueError, TypeError):
-            snr_val = 0.0
+        snr_val = snr_value(spot['rp'])
+        if math.isnan(snr_val):
+            snr_val = -math.inf  # no SNR: sorts below every report
 
         wsjt = src == 'wsjt'
         for col, val in enumerate(values):

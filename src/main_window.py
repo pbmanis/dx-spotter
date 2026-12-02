@@ -13,7 +13,7 @@ All inter-component communication uses Qt signals so that MQTT / WSJT-X
 background threads can safely call into the UI via the signal/slot mechanism.
 """
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QApplication,
@@ -29,6 +29,13 @@ from pyqtgraph.dockarea import DockArea, Dock
 from pyqtgraph.parametertree import Parameter, ParameterTree
 
 from band_map import BandMap
+from get_propagation import (
+    SUN_EVENT_WINDOW_MINUTES,
+    maidenhead_to_latlon,
+    sun_event_offset_text,
+    sun_times,
+)
+from snr_history import SnrHistory
 from spot_window import DataFilter, SpotTable, make_app_icon  # re-export make_app_icon
 
 
@@ -94,6 +101,11 @@ class MainWindow(QMainWindow):
         corresponding rows in the spot table.
     call_active : pyqtSignal(str)
         The previously busy callsign is calling CQ again; restores full colors.
+    snr_report : pyqtSignal(str, str, int, float, str)
+        One SNR report ``(call, band, snr, unix_time, source)`` with source
+        ``'wsjt'``, ``'psk'`` or ``'cluster'``, including reports kept out of
+        the table by the reshow gates; recorded in the SNR history, and for
+        WSJT-X shown as the latest SNR in the call's WSJT-X row.
     restart_requested : pyqtSignal()
         Restart menu item chosen → :meth:`~DXSpotter._restart`.
     settings_changed : pyqtSignal(dict)
@@ -112,6 +124,7 @@ class MainWindow(QMainWindow):
     new_spot          = pyqtSignal(dict)   # MQTT/WSJT-X thread → table (thread-safe)
     call_busy         = pyqtSignal(str)    # WSJT-X thread → dim call in table
     call_active       = pyqtSignal(str)    # WSJT-X thread → undim call in table
+    snr_report        = pyqtSignal(str, str, int, float, str)  # listener threads → SNR history
     restart_requested  = pyqtSignal()      # File → Restart → DXSpotter
     settings_changed   = pyqtSignal(dict) # any param change → DXSpotter
     criterion_changed  = pyqtSignal(str)  # award criteria radio button → DXSpotter
@@ -156,6 +169,13 @@ class MainWindow(QMainWindow):
         self._station_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._station_label.setStyleSheet("padding: 0 10px;")
         clock_bar.addWidget(self._station_label)
+
+        # Today's sunrise/sunset at the station grid (UTC and local time)
+        self._sun_label = QLabel()
+        self._sun_label.setStyleSheet("padding: 0 10px;")
+        clock_bar.addWidget(self._sun_label)
+        self._station_grid: str = ""
+        self._sun_minute: str | None = None  # local minute the sun label is for
 
         self._clock_label = QLabel()
         self._clock_label.setStyleSheet("padding: 0 10px;")
@@ -213,11 +233,14 @@ class MainWindow(QMainWindow):
 
         left_dock    = Dock("Settings",      size=(300, 700))
         right_dock   = Dock("Spots",         size=(1100, 525))
+        self._grayline_dock = Dock("Grayline", size=(1100, 525))
         paper_dock   = Dock("Paper QSL Only", size=(1100, 525))
         bandmap_dock = Dock("Band Map",      size=(1100, 175))
         area.addDock(left_dock,    'left')
         area.addDock(right_dock,   'right',  relativeTo=left_dock)
-        area.addDock(paper_dock,   'below',  relativeTo=right_dock)
+        # 'below' tabs each dock after its neighbor: Spots, Grayline, Paper QSL Only
+        area.addDock(self._grayline_dock, 'below', relativeTo=right_dock)
+        area.addDock(paper_dock,   'below',  relativeTo=self._grayline_dock)
         area.addDock(bandmap_dock, 'bottom', relativeTo=right_dock)
         right_dock.raiseDock()  # make the Spots dock the default visible one
 
@@ -298,6 +321,8 @@ class MainWindow(QMainWindow):
         self.new_spot.connect(self._spot_table.add_spot)
         self.call_busy.connect(self._spot_table.dim_call)
         self.call_active.connect(self._spot_table.undim_call)
+        self._snr_history = SnrHistory()
+        self.snr_report.connect(self._on_snr_report)
         self._spot_table.spot_activated.connect(self.spot_activated)
         if initial_display_filter != 'all':
             self._spot_table.set_display_filter(initial_display_filter)
@@ -427,8 +452,43 @@ class MainWindow(QMainWindow):
                 return
 
     def _update_clock(self) -> None:
-        # refresh the GMT clock in the top toolbar, called every second
+        # refresh the GMT clock in the top toolbar, called every second, and
+        # the sunrise/sunset label each minute (relative times, new date)
         self._clock_label.setText(datetime.now(timezone.utc).strftime("%H:%M:%S") + "Z")
+        minute: str = datetime.now().strftime("%Y%m%d%H%M")
+        if self._sun_minute is not None and minute != self._sun_minute:
+            self._update_sun_times()
+
+    def _update_sun_times(self) -> None:
+        # Show the sunrise and sunset of the current local date at the station
+        # grid, in UTC and local time, each followed by the time relative to
+        # it when within SUN_EVENT_WINDOW_MINUTES (e.g. "(SS-10)"); "—" for
+        # polar day/night, empty if the grid is not valid.
+        now: datetime = datetime.now().astimezone()
+        self._sun_minute = now.strftime("%Y%m%d%H%M")
+        local_noon: datetime = now.replace(hour=12, minute=0, second=0, microsecond=0)
+        try:
+            lat, lon = maidenhead_to_latlon(self._station_grid)
+        except ValueError:
+            self._sun_label.setText("")
+            return
+        utc_noon: datetime = local_noon.astimezone(timezone.utc)
+        utc_midnight: datetime = utc_noon.replace(hour=0)
+        times: dict[str, float | None] = sun_times(lat, lon, utc_noon)
+        parts: list[str] = []
+        for label, key in (("Sunrise", "sunrise"), ("Sunset", "sunset")):
+            minutes = times[key]
+            if minutes is None:
+                parts.append(f"{label} —")
+                continue
+            event_utc: datetime = utc_midnight + timedelta(minutes=minutes)
+            event_local: datetime = event_utc.astimezone()
+            text: str = f"{label} {event_utc:%H:%M}Z / {event_local:%H:%M %Z}"
+            offset_minutes: float = (now - event_utc).total_seconds() / 60.0
+            if abs(offset_minutes) < SUN_EVENT_WINDOW_MINUTES:
+                text += f" ({sun_event_offset_text(key, offset_minutes)})"
+            parts.append(text)
+        self._sun_label.setText("    ".join(parts))
 
     def _update_was_label(self) -> None:
         if self._was_rb is None:
@@ -487,9 +547,34 @@ class MainWindow(QMainWindow):
         self._lbl_total.setText(str(total))
 
     def clear_table(self) -> None:
-        """Clear all rows from the spot table and all spots from the bandmap."""
+        """Clear the spot table, the bandmap and the SNR history."""
         self._spot_table.clear()
         self._band_map.clear()
+        self._snr_history.clear()
+
+    def _on_snr_report(
+        self, call: str, band: str, snr: int, unix_time: float, source: str
+    ) -> None:
+        # Record the report; a WSJT-X decode also updates the call's table row.
+        self._snr_history.add(call, unix_time, snr, source)
+        if source == 'wsjt':
+            self._spot_table.update_snr(call, band, snr)
+
+    def snr_history(self, call: str) -> list[tuple[float, int, str]]:
+        """Return the recent SNR reports (WSJT-X, PSK Reporter, cluster) for a callsign.
+
+        Parameters
+        ----------
+        call : str
+            Callsign to look up.
+
+        Returns
+        -------
+        list of tuple[float, int, str]
+            ``(unix_time, snr, source)`` reports; see
+            :meth:`~snr_history.SnrHistory.reports`.
+        """
+        return self._snr_history.reports(call)
 
     def set_data_filter(self, data_filter: DataFilter) -> None:
         """Push the data filters (mode, range, decode, skimmer) to the table and bandmap.
@@ -574,6 +659,26 @@ class MainWindow(QMainWindow):
                 return btn.property('display_filter')
         return _DEFAULT_DISPLAY_FILTER
 
+    def set_grayline_view(self, view: QWidget) -> None:
+        """Place the grayline map widget in the Grayline dock.
+
+        Parameters
+        ----------
+        view : QWidget
+            The :class:`~grayline_view.GraylineView` built by DXSpotter.
+        """
+        self._grayline_dock.addWidget(view)
+
+    def visible_spots(self) -> list[dict]:
+        """Return the spots shown in the Spots table (after all filters).
+
+        Returns
+        -------
+        list of dict
+            See :meth:`~spot_window.SpotTable.visible_spots`.
+        """
+        return self._spot_table.visible_spots()
+
     def update_paper_only_list(self, entries: list[dict]) -> None:
         """Populate the Paper QSL-only dock table.
 
@@ -645,6 +750,8 @@ class MainWindow(QMainWindow):
         """
         parts = [p.upper() for p in (call, grid) if p]
         self._station_label.setText("  ".join(parts))
+        self._station_grid = grid
+        self._update_sun_times()
 
     def set_pskr_status(self, text: str, ok: bool | str | None = None) -> None:
         """Update the PSK Reporter connection status indicator in the status bar.
@@ -657,7 +764,7 @@ class MainWindow(QMainWindow):
             ``True``    → green text (connected, messages arriving).
             ``'warn'``  → yellow text (connected but broker silent).
             ``False``   → orange text (error / reconnecting).
-            ``None``    → grey text (unknown / not yet connected).
+            ``None``    → gray text (unknown / not yet connected).
         """
         if ok is True:
             color = "#55cc55"
@@ -681,7 +788,7 @@ class MainWindow(QMainWindow):
             ``True``    → green text  (connected, decodes arriving).
             ``'warn'``  → yellow text (connected but no recent decodes).
             ``False``   → red text    (no heartbeat for > 45 s).
-            ``None``    → grey text   (disabled or waiting for first packet).
+            ``None``    → gray text   (disabled or waiting for first packet).
         """
         if ok is True:
             color = "#55cc55"
@@ -704,7 +811,7 @@ class MainWindow(QMainWindow):
         ok : bool or None, optional
             ``True``  → green text (backend reachable).
             ``False`` → red text (enabled but unreachable).
-            ``None``  → grey text (rig control disabled).
+            ``None``  → gray text (rig control disabled).
         """
         if ok is True:
             color = "#55cc55"
@@ -727,7 +834,7 @@ class MainWindow(QMainWindow):
         ok : bool or None, optional
             ``True``  → green text (TCP session established).
             ``False`` → orange text (connecting / reconnecting).
-            ``None``  → grey text (disabled).
+            ``None``  → gray text (disabled).
         """
         if ok is True:
             color = "#55cc55"

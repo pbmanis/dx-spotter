@@ -39,3 +39,18 @@ You can download cty plist from https://www.country-files.com/cty/cty.plist and 
 ## Build an app:
 ./build_app.sh
 
+# History
+
+0.4.0.1 : 2026-12-02.
+
+* Add command-click on the grayline map to display the SNR history for stations on the map near/on a mouse command-click. 
+* Change the filtering of 0-dB SNRs so that missing SNR reports are handled properly, rather than being assigned a value of 0. 
+ 
+0.4.0.0 : 2026-12-01. 
+
+* Add grayline plot pane that shows a world map based on the spots or the log history. This can show current spots and conditions on a band, and identify greline and other openings. Lines between the receiver and transmitter have thickness that indicates how close to sunrise or sunset the DX station is, whien within 60 minues either side, and the actual minutes are shown in the tooltip for each line. This is just an indicator for potential grayline paths (and also when showing the historical log data).
+* The distance range over which spot origins are included in the plot are shown with a partially-tranparent cyan circle. This is to limit the spotters to a region around the current operating location. 
+* RR73 is no longer considered a valid grid square, and a lookback is implemented to see of the call can be associated with a valid square; otherwise no grid is indicated (and lines are drawn only according to the prefix).
+
+0.3.9.0 : 2026-12-01. 
+* Fix filtering to more accurately locate spotter stations for the distance filtering; add tool tips on the telnet servers to show current activity.
