@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import sys
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 
 NATURAL_EARTH_URL: str = (
@@ -58,11 +59,16 @@ def missing_files(data_dir: Path = NATURAL_EARTH_DIR) -> list[str]:
     ]
 
 
-def download_files(names: list[str], data_dir: Path = NATURAL_EARTH_DIR) -> None:
+def download_files(
+    names: list[str],
+    data_dir: Path = NATURAL_EARTH_DIR,
+    progress: Callable[[int], None] | None = None,
+) -> None:
     """Download Natural Earth GeoJSON files into a directory.
 
     Each file is written under a temporary name and renamed when complete,
-    so an interrupted download leaves no partial file behind.
+    so an interrupted download (including one stopped by an exception raised
+    from ``progress``) leaves no partial file behind.
 
     Parameters
     ----------
@@ -70,18 +76,36 @@ def download_files(names: list[str], data_dir: Path = NATURAL_EARTH_DIR) -> None
         File names without the ``.geojson`` extension.
     data_dir : Path, optional
         Destination directory, created if needed.
+    progress : callable or None, optional
+        Called during the download with the bytes received so far over all
+        files (compare with the sizes in :data:`NATURAL_EARTH_FILES`).
     """
     data_dir.mkdir(parents=True, exist_ok=True)
+    done: int = 0  # bytes of the files already completed
     for name in names:
         url: str = f"{NATURAL_EARTH_URL}/{name}.geojson"
         dest: Path = data_dir / f"{name}.geojson"
         partial: Path = dest.with_suffix(".geojson.part")
+        size: int = NATURAL_EARTH_FILES[name]
         print(f"    Downloading {url}")
+
+        # urlretrieve hook; offset and size are bound now, for this file
+        def report(
+            blocks: int,
+            block_size: int,
+            _total: int,
+            offset: int = done,
+            size: int = size,
+        ) -> None:
+            if progress is not None:
+                progress(offset + min(blocks * block_size, size))
+
         try:
-            urllib.request.urlretrieve(url, partial)
+            urllib.request.urlretrieve(url, partial, reporthook=report)
             partial.replace(dest)
         finally:
             partial.unlink(missing_ok=True)
+        done += size
 
 
 def _confirm(prompt: str) -> bool:
