@@ -142,4 +142,14 @@ dmypy.json
 # Pyre type checker
 .pyre/
 src/data/cty.plist
+
+# Natural Earth map files: too large for the repository; fetched by
+# build_app.sh or 'uv run fetch-naturalearth'
+src/data/naturalearth/
 .vscode/dead-code-history.json
+src/data/naturalearth/*.geojson
+
+# misc propagation tables generated for temporary info.
+src/propagation_wspr_*.tsv
+src/propagation_last24h.xml
+psk_propagation_last24h.xml
