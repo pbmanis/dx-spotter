@@ -32,6 +32,7 @@ import pyqtgraph as pg
 from pyhamtools import Callinfo, LookupLib
 
 import cty_cache
+import fcc_db
 from adif_log import QsoRecord, read_qso_records
 from appconfig import load_config
 from get_propagation import (
@@ -71,6 +72,17 @@ MAINLAND_US_DXCC: int = 291
 # ADIF DXCC entity number of Canada; with the mainland US, never in the map's
 # layer of QSOs outside the grayline openings.
 CANADA_DXCC: int = 1
+# worked_location sources that are only approximate (no valid locator): the
+# US state center and the DXCC entity position.  Marked with APPROX_MARK
+# before the map tip distance and an open end circle.
+APPROXIMATE_SOURCES: frozenset[str] = frozenset({"state", "callsign"})
+APPROX_MARK: str = "\u2248"  # "≈"
+# worked_location source -> find_grayline_qsos count
+_SOURCE_COUNTS: dict[str, str] = {
+    "refined": "grid_refined",
+    "state": "state_center",
+    "callsign": "callsign_only",
+}
 # Operator locator by date, used when a QSO's own grid is empty or invalid:
 # (first UTC date at the location, locator), in date order. QSOs before the
 # first date use the first locator.
@@ -166,9 +178,10 @@ class GraylineQso:
         Great-circle distance along the likely path, in kilometers.
     target : tuple[float, float]
         Latitude and longitude used for the worked station, in degrees.
-    target_from_callsign : bool
-        True if ``target`` is the callsign's DXCC entity position (cty.dat)
-        rather than the center of the logged locator.
+    target_approximate : bool
+        True if the logged locator is missing or invalid, so ``target`` is
+        only the state center (US, FCC database) or the callsign's DXCC
+        entity position (cty.dat); see :data:`APPROXIMATE_SOURCES`.
     """
 
     qso: QsoRecord
@@ -180,7 +193,7 @@ class GraylineQso:
     terminator_offset_minutes: float | None
     distance_km: float
     target: tuple[float, float]
-    target_from_callsign: bool
+    target_approximate: bool
 
 
 @dataclass(frozen=True)
@@ -195,14 +208,15 @@ class LocatedQso:
         Operator locator used for the path.
     target : tuple[float, float]
         Latitude and longitude used for the worked station, in degrees.
-    target_from_callsign : bool
-        True if ``target`` is the callsign's DXCC entity position (cty.dat).
+    target_approximate : bool
+        True if ``target`` is only approximate (see
+        :attr:`GraylineQso.target_approximate`).
     """
 
     qso: QsoRecord
     station_grid: str
     target: tuple[float, float]
-    target_from_callsign: bool
+    target_approximate: bool
 
 
 def nearest_terminator(
@@ -397,7 +411,7 @@ def classify_qso(
     station_grid: str,
     target: tuple[float, float],
     delta_minutes: int,
-    target_from_callsign: bool = False,
+    target_approximate: bool = False,
 ) -> GraylineQso | None:
     """Check whether a QSO falls inside a short- or long-path opening.
 
@@ -413,9 +427,9 @@ def classify_qso(
         Latitude and longitude of the worked station, in degrees.
     delta_minutes : int
         Time margin at each end of the path, in minutes.
-    target_from_callsign : bool
-        Whether ``target`` came from the callsign (see
-        :attr:`GraylineQso.target_from_callsign`).
+    target_approximate : bool
+        Whether ``target`` is only approximate (see
+        :attr:`GraylineQso.target_approximate`).
 
     Returns
     -------
@@ -443,7 +457,7 @@ def classify_qso(
         result.terminator_offset_minutes,
         result.distance_km,
         target,
-        target_from_callsign,
+        target_approximate,
     )
 
 
@@ -473,20 +487,28 @@ def worked_location(
     tuple[tuple[float, float], str] or None
         ``((lat, lon), source)``, where source is ``'grid'`` (the locator
         center), ``'refined'`` (a 4-character locator replaced by the
-        cty.dat entity position, which lies inside the square) or
-        ``'callsign'`` (no valid locator; entity position). None if neither
-        is known.
+        cty.dat entity position, which lies inside the square), ``'state'``
+        (no valid locator, a mainland US call; the center of its licensee's
+        state from the FCC database) or ``'callsign'`` (no valid locator;
+        entity position).  ``'state'`` and ``'callsign'`` are
+        :data:`APPROXIMATE_SOURCES`.  None if neither is known.
     """
     entity_location: tuple[float, float] | None = None
+    entity_dxcc: int = -1
     if callinfo is not None:
         try:
             entity: dict = callinfo.get_all(call)
             entity_location = (float(entity["latitude"]), float(entity["longitude"]))
+            entity_dxcc = int(entity.get("adif", -1))
         except (KeyError, ValueError):
             entity_location = None
     try:
         grid_location: tuple[float, float] = maidenhead_to_latlon(locator)
     except ValueError:
+        if entity_dxcc == MAINLAND_US_DXCC:
+            state_center: tuple[float, float] | None = fcc_db.lookup_state_center(call)
+            if state_center is not None:
+                return state_center, "state"
         return (entity_location, "callsign") if entity_location else None
     if (
         entity_location is not None
@@ -547,7 +569,8 @@ def find_grayline_qsos(
         ``'excluded_us'`` (of those, left out as mainland US),
         ``'located'`` (of the rest, with a worked-station position), of
         which ``'grid_refined'`` (4-character locator replaced by the entity
-        position) and ``'callsign_only'`` (no valid locator, entity position
+        position), ``'state_center'`` (no valid locator, US state center
+        used) and ``'callsign_only'`` (no valid locator, entity position
         used); ``'corrected_grid'`` and ``'dated_grid'`` (of the located,
         with a corrected operator locator, or with ``my_grid`` empty or
         invalid and so placed by :data:`MY_GRID_HISTORY`), and ``'grayline'``.
@@ -561,6 +584,7 @@ def find_grayline_qsos(
             "located",
             "grid_refined",
             "callsign_only",
+            "state_center",
             "corrected_grid",
             "dated_grid",
             "grayline",
@@ -592,7 +616,7 @@ def find_grayline_qsos(
         target, source = location
         counts["located"] += 1
         if source != "grid":
-            counts["grid_refined" if source == "refined" else "callsign_only"] += 1
+            counts[_SOURCE_COUNTS[source]] += 1
         station_grid: str = MY_GRID_CORRECTIONS.get(qso.my_grid.upper(), qso.my_grid)
         if station_grid != qso.my_grid:
             counts["corrected_grid"] += 1
@@ -602,12 +626,14 @@ def find_grayline_qsos(
             station_grid = _my_grid_on(qso.timestamp.date())
             counts["dated_grid"] += 1
         result: GraylineQso | None = classify_qso(
-            qso, station_grid, target, delta_minutes, source != "grid"
+            qso, station_grid, target, delta_minutes, source in APPROXIMATE_SOURCES
         )
         if result is not None:
             found.append(result)
         elif qso.dxcc not in (MAINLAND_US_DXCC, CANADA_DXCC):
-            others.append(LocatedQso(qso, station_grid, target, source != "grid"))
+            others.append(
+                LocatedQso(qso, station_grid, target, source in APPROXIMATE_SOURCES)
+            )
     counts["grayline"] = len(found)
     return found, others, counts
 
@@ -636,9 +662,19 @@ def near_terminator_event(
     return item.terminator
 
 
-def _locator_text(qso: QsoRecord, from_callsign: bool) -> str:
-    # Logged locator, with "*" if the position came from the callsign.
-    return f"{qso.locator}{'*' if from_callsign else ''}"
+def _locator_text(qso: QsoRecord, approximate: bool) -> str:
+    # Logged locator for the printed table, "*" if the position is approximate.
+    return f"{qso.locator}{'*' if approximate else ''}"
+
+
+def _map_tip_columns(
+    qso: QsoRecord, approximate: bool, distance_km: float
+) -> tuple[str, str]:
+    # Map tip locator and distance columns: no locator and APPROX_MARK before
+    # the distance when the position is approximate (as in Spots mode).
+    locator: str = "" if approximate else qso.locator
+    distance: str = (APPROX_MARK if approximate else "") + f"{distance_km:,.0f}"
+    return f"{locator[:6]:<6}", f"{distance:>7} km"
 
 
 def print_grayline_qsos(
@@ -664,7 +700,8 @@ def print_grayline_qsos(
         f"Near my terminator (within {near_minutes:.0f} min):"
         f" {TERMINATOR_COLORS['sunrise']}sunrise{ANSI_RESET}"
         f"  {TERMINATOR_COLORS['sunset']}sunset{ANSI_RESET}"
-        f"   * = position from the callsign's DXCC entity (cty.dat)"
+        "   * = no valid locator: position from the US state center (FCC"
+        " database) or the callsign's DXCC entity (cty.dat)"
     )
     header: str = (
         f"{'Date':<10} {'Time':<5} {'Call':<12} {'Band':<5} {'Freq (MHz)':>10}"
@@ -691,7 +728,7 @@ def print_grayline_qsos(
         print(
             f"{color}{qso.timestamp:%Y-%m-%d} {qso.timestamp:%H:%M} {qso.call:<12}"
             f" {qso.band:<5} {freq:>10} {qso.mode:<5} {qso.rst_sent:>5}"
-            f" {qso.rst_rcvd:>5} {_locator_text(qso, item.target_from_callsign):<8} {item.path:<5}"
+            f" {qso.rst_rcvd:>5} {_locator_text(qso, item.target_approximate):<8} {item.path:<5}"
             f" {item.distance_km:>9,.0f} {item.dark_label:<8}"
             f" {item.dark_fraction:>10.0%}  {near:<13}"
             f"{ANSI_RESET if color else ''}"
@@ -700,8 +737,8 @@ def print_grayline_qsos(
         f"\n{counts['in_range']} QSOs on {'/'.join(GRAYLINE_BANDS)} in the date"
         f" range, {counts['excluded_us']} mainland US left out,"
         f" {counts['located']} located ({counts['grid_refined']} 4-char"
-        f" locators refined and {counts['callsign_only']} without a locator"
-        f" placed from the callsign; my grid: {counts['corrected_grid']} corrected,"
+        f" locators refined; without a locator, {counts['state_center']} placed"
+        f" at the US state center and {counts['callsign_only']} from the callsign; my grid: {counts['corrected_grid']} corrected,"
         f" {counts['dated_grid']} from my location history),"
         f" {counts['grayline']} inside a grayline opening:"
         f" {near_counts['sunrise']} near my sunrise,"
@@ -835,12 +872,15 @@ def add_grayline_qso_paths(
         qso: QsoRecord = other.qso
         freq: str = f"{qso.freq_mhz:.4f} MHz" if qso.freq_mhz else ""
         station: tuple[float, float] = maidenhead_to_latlon(other.station_grid)
+        locator, distance = _map_tip_columns(
+            qso,
+            other.target_approximate,
+            great_circle_distance_km(station, other.target),
+        )
         tip: str = (
             f"{qso.timestamp:%Y-%m-%d %H:%M}  {freq:>12}  {qso.call:<10}"
-            f"  {_locator_text(qso, other.target_from_callsign):<7}"
-            f"  {qso.rst_sent:>3}/{qso.rst_rcvd:<3}  QSL {qso.qsl or '-':<2}"
-            f"  {great_circle_distance_km(station, other.target):>6,.0f} km"
-            f"     DX {sun_state_text(other.target, qso.timestamp)}"
+            f"  {locator}  {qso.rst_sent:>3}/{qso.rst_rcvd:<3}  QSL {qso.qsl or '-':<2}"
+            f"  {distance}     DX {sun_state_text(other.target, qso.timestamp)}"
         )
         factor: float = sun_window_width_factor(other.target, qso.timestamp)
         world.add_path(
@@ -852,16 +892,19 @@ def add_grayline_qso_paths(
             z_value=5.0 + factor,  # wider on top, all under the grayline QSOs
             layer="other",
             category=qso.band,
+            open_end=other.target_approximate,
         )
     for item in found:
         terminator: str | None = near_terminator_event(item, near_minutes)
         qso: QsoRecord = item.qso
         freq: str = f"{qso.freq_mhz:.4f} MHz" if qso.freq_mhz else ""
+        locator, distance = _map_tip_columns(
+            qso, item.target_approximate, item.distance_km
+        )
         tip: str = (
             f"{qso.timestamp:%Y-%m-%d %H:%M}  {freq:>12}  {qso.call:<10}"
-            f"  {_locator_text(qso, item.target_from_callsign):<7}"
-            f"  {qso.rst_sent:>3}/{qso.rst_rcvd:<3}"
-            f"  QSL {qso.qsl or '-':<2}  {item.distance_km:>6,.0f} km"
+            f"  {locator}  {qso.rst_sent:>3}/{qso.rst_rcvd:<3}"
+            f"  QSL {qso.qsl or '-':<2}  {distance}"
             f"{' LP' if item.path == 'long' else '   '}"
             f"  DX {sun_state_text(item.target, qso.timestamp)}"
         )
@@ -878,6 +921,7 @@ def add_grayline_qso_paths(
             tip=tip,
             z_value=(20.0 if terminator else 10.0) + factor,
             category=qso.band,
+            open_end=item.target_approximate,
         )
 
 

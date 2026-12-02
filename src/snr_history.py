@@ -6,18 +6,25 @@ decode, and the PSK Reporter and DX cluster reports that pass the app's
 filters, including those the reshow gates keep out of the spot table.
 :class:`SnrHistoryPopup` plots those reports over a parent widget (the
 grayline map), one color per station and one symbol per source
-(:data:`SOURCE_STYLES`); it hides when the mouse leaves it or on a
-command-click on it.
+(:data:`SOURCE_STYLES`), against minutes relative to the time the plot was
+made (0 at the right, history negative).  The local WSJT-X reports are the
+most salient: for a station with WSJT-X reports, they are drawn on top and
+its PSK Reporter and cluster symbols are partly transparent
+(:data:`SECONDARY_ALPHA`).  It zooms and pans like any
+pyqtgraph plot, and hides when the mouse leaves it or on a command-click on
+it.
 """
 
 from __future__ import annotations
 
+import math
 import time
 from collections import deque
 
 import numpy as np
 import pyqtgraph as pg
 from PyQt6.QtCore import QEvent, QPoint, Qt
+from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import QFrame, QVBoxLayout, QWidget
 from pyqtgraph.GraphicsScene.mouseEvents import MouseClickEvent
 
@@ -28,6 +35,15 @@ PRUNE_INTERVAL_SECS: float = 60.0  # stale calls are removed at most this often
 POPUP_SIZE_PX: tuple[int, int] = (520, 320)
 LEGEND_ROWS: int = 3  # the legend uses two columns beyond this many series
 POPUP_MARGIN_PX: int = 10  # the click point lies this far inside the popup
+# Minute steps for the time axis ticks.  Labeled major ticks use the smallest
+# step giving at most MAX_MAJOR_TICKS over the shown span; unlabeled minor
+# ticks at most MAX_MINOR_TICKS (every minute over the whole history).
+TICK_STEPS_MIN: tuple[int, ...] = (1, 2, 5, 10, 15, 30, 60, 120, 240, 480, 1440)
+MAX_MAJOR_TICKS: int = 8
+MAX_MINOR_TICKS: int = 90
+# Fraction of the span beyond each end of the time axis: room for half an end
+# label, which pyqtgraph hides if it would extend past the axis.
+TIME_AXIS_PADDING: float = 0.05
 # Report source -> (legend label, symbol, joined by a line).  Only WSJT-X
 # reports share one receiver (this station), so only they are joined.
 SOURCE_STYLES: dict[str, tuple[str, str, bool]] = {
@@ -35,6 +51,49 @@ SOURCE_STYLES: dict[str, tuple[str, str, bool]] = {
     "psk": ("PSKR", "s", False),
     "cluster": ("Cluster", "t", False),
 }
+# Opacity of a station's PSK Reporter and cluster symbols when it also has
+# WSJT-X reports, so the local WSJT-X reports stand out (drawn on top).
+SECONDARY_ALPHA: float = 0.63
+
+
+def _tick_step(span_min: float, max_ticks: int) -> int:
+    # Smallest step in TICK_STEPS_MIN giving at most max_ticks over the span.
+    for step in TICK_STEPS_MIN:
+        if span_min / step <= max_ticks:
+            return step
+    return TICK_STEPS_MIN[-1]
+
+
+def _axis_start(span_min: float) -> int:
+    # Minutes before the plot time at which the time axis starts: the span
+    # rounded up to a whole number of major ticks, so both ends are labeled.
+    start: int = max(math.ceil(span_min), 1)
+    while start % (step := _tick_step(start, MAX_MAJOR_TICKS)):
+        start += step - start % step
+    return start
+
+
+class _MinutesAxis(pg.AxisItem):
+    # Time axis in minutes relative to the plot time, with labels on the
+    # major ticks only; the tick steps follow the shown span (zoom).
+
+    def __init__(self) -> None:
+        super().__init__("bottom")
+        self.setStyle(maxTextLevel=0)  # labels on the major ticks only
+
+    def tickSpacing(
+        self, minVal: float, maxVal: float, size: float
+    ) -> list[tuple[float, float]]:
+        span: float = maxVal - minVal
+        return [
+            (_tick_step(span, MAX_MAJOR_TICKS), 0.0),
+            (_tick_step(span, MAX_MINOR_TICKS), 0.0),
+        ]
+
+    def tickStrings(
+        self, values: list[float], scale: float, spacing: float
+    ) -> list[str]:
+        return [str(round(value)) for value in values]  # round() also drops "-0"
 
 
 class SnrHistory:
@@ -109,7 +168,10 @@ class SnrHistoryPopup(QFrame):
 
     The popup is placed over its parent widget with the click point just
     inside its top-left corner, so the mouse starts inside it.  It hides when
-    the mouse leaves it or on a command-click on it.
+    the mouse leaves it or on a command-click on it.  The plot zooms and pans
+    like any pyqtgraph plot (wheel, drag, right-drag, the "A" auto-range
+    button); its context menu is off because opening it would move the mouse
+    out of the popup and hide it.
 
     Parameters
     ----------
@@ -123,14 +185,11 @@ class SnrHistoryPopup(QFrame):
         self.setFrameShape(QFrame.Shape.Box)
         self.setStyleSheet("SnrHistoryPopup { background: white; }")
         self.plot: pg.PlotWidget = pg.PlotWidget(
-            background="w", axisItems={"bottom": pg.DateAxisItem(utcOffset=0)}
+            background="w", axisItems={"bottom": _MinutesAxis()}
         )
         self.plot.setLabel("left", "SNR (dB)")
-        self.plot.setLabel("bottom", "Time (UTC)")
         self.plot.showGrid(x=True, y=True, alpha=0.2)
-        self.plot.setMouseEnabled(x=False, y=False)
         self.plot.setMenuEnabled(False)
-        self.plot.hideButtons()
         self._legend: pg.LegendItem = self.plot.addLegend(
             offset=(-10, 10),
             labelTextColor="k",
@@ -155,18 +214,26 @@ class SnrHistoryPopup(QFrame):
         reports : dict[str, list[tuple[float, int, str]]]
             ``(unix_time, snr, source)`` reports by callsign.  Each station
             is drawn in its own color, each source with its own symbol, and
-            each (station, source) series is named in the legend.
+            each (station, source) series is named in the legend.  Times are
+            shown in minutes relative to now.  For a station with WSJT-X
+            reports, those are drawn on top and its other reports with
+            :data:`SECONDARY_ALPHA` opacity.
         at : QPoint
             Click point in the parent's coordinates.
         """
         self.plot.clear()  # also removes the legend entries
         now: float = time.time()
         earliest: float = now
+        self.plot.setLabel(
+            "bottom",
+            f"Minutes relative to {time.strftime('%H:%M:%S', time.gmtime(now))} UTC",
+        )
         heard: dict[str, list[tuple[float, int, str]]] = {
             call: call_reports for call, call_reports in reports.items() if call_reports
         }
         for index, (call, call_reports) in enumerate(heard.items()):
             color: str = SERIES_COLORS[index % len(SERIES_COLORS)]
+            has_wsjt: bool = any(report[2] == "wsjt" for report in call_reports)
             for source, (label, symbol, joined) in SOURCE_STYLES.items():
                 series: list[tuple[float, int, str]] = sorted(
                     report for report in call_reports if report[2] == source
@@ -178,17 +245,24 @@ class SnrHistoryPopup(QFrame):
                 connect: np.ndarray = np.append(
                     np.diff(times) <= MAX_GAP_SECONDS, False
                 )
-                self.plot.plot(
-                    times,
+                alpha: float = SECONDARY_ALPHA if has_wsjt and source != "wsjt" else 1.0
+                fill: QColor = pg.mkColor(color)
+                fill.setAlphaF(alpha)
+                outline: QColor = pg.mkColor("black")
+                outline.setAlphaF(alpha)
+                item: pg.PlotDataItem = self.plot.plot(
+                    (times - now) / 60.0,
                     [report[1] for report in series],
                     pen=pg.mkPen(color, width=2) if joined else None,
                     connect=connect,
                     symbol=symbol,
                     symbolSize=7,
-                    symbolBrush=color,
-                    symbolPen=pg.mkPen("black", width=1),
+                    symbolBrush=fill,
+                    symbolPen=pg.mkPen(outline, width=1),
                     name=f"{call} {label}",
                 )
+                if source == "wsjt":
+                    item.setZValue(1)  # above the PSK Reporter and cluster symbols
                 earliest = min(earliest, float(times[0]))
         self._legend.setColumnCount(1 if len(self._legend.items) <= LEGEND_ROWS else 2)
         unheard: list[str] = [call for call in reports if call not in heard]
@@ -196,7 +270,10 @@ class SnrHistoryPopup(QFrame):
         if unheard:
             title += f"; none for: {', '.join(unheard)}"
         self.plot.setTitle(title, color="k", size="9pt")
-        self.plot.setXRange(earliest if earliest < now else now - 60.0, now)
+        self.plot.enableAutoRange(y=True)  # undo an earlier popup's zoom
+        self.plot.setXRange(
+            -_axis_start((now - earliest) / 60.0), 0.0, padding=TIME_AXIS_PADDING
+        )
 
         area = self._area_widget.rect()
         x: int = min(at.x() - POPUP_MARGIN_PX, area.width() - self.width() - 2)

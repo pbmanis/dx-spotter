@@ -896,6 +896,7 @@ class SpotTable(QWidget):
                 'md':          mode,
                 'b':           spot.get('b', ''),
                 'freq_offset': spot.get('freq_offset', 0),
+                'abs_freq_hz': spot.get('abs_freq_hz', 0),
                 'unix_time':   spot.get('unix_time', 0.0),
                 'rp':          spot.get('rp', '0'),
                 'msg':         spot.get('msg', ''),

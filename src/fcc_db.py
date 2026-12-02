@@ -543,6 +543,7 @@ def clear_lookup_cache() -> None:
     read the newly built database.
     """
     lookup_location.cache_clear()
+    lookup_state_center.cache_clear()
 
 
 _CLASS_NAMES: dict[str, str] = {
@@ -552,6 +553,31 @@ _CLASS_NAMES: dict[str, str] = {
     "A": "Advanced",
     "E": "Extra",
 }
+
+
+@functools.lru_cache(maxsize=8192)
+def lookup_state_center(call: str) -> tuple[float, float] | None:
+    """Return the center of the US state a callsign is licensed in, or ``None``.
+
+    Uses the licensee's state (EN table mailing address) from the local FCC
+    database and the state centroid table; for placing a US station whose
+    locator is unknown.
+
+    Parameters
+    ----------
+    call : str
+        Amateur radio callsign (case-insensitive).
+
+    Returns
+    -------
+    tuple[float, float] or None
+        ``(latitude, longitude)`` of the state center in decimal degrees, or
+        ``None`` if the call or its state is not in the database.
+    """
+    info: dict[str, str] | None = lookup_callsign_info(call)
+    if info is None:
+        return None
+    return _US_STATE_CENTROIDS.get(info["state"].upper())
 
 
 def lookup_callsign_info(call: str) -> dict[str, str] | None:

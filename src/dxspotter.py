@@ -27,7 +27,7 @@ from callsign_corrections import correct_entity
 from commander_client import CommanderClient, is_available as commander_available
 import cty_cache
 import fcc_db
-from grayline_view import GraylineView
+from grayline_view import GraylineView, MapFilesPlaceholder, offer_map_download
 from main_window import MainWindow, make_app_icon
 from mqtt_listener import MqttListener
 from rigctld_client import RigctldClient, is_available as rigctld_available
@@ -374,6 +374,8 @@ class DXSpotter:
                 self.wsjt_listener.reset_call_times()
             if self.window is not None:
                 self.window.clear_table()
+            if self._grayline_view is not None:
+                self._grayline_view.clear_spots()
 
         # When the band changes, QSY the radio via rigctld
         if self.args.band != old_band and self.args.band is not None:
@@ -448,6 +450,8 @@ class DXSpotter:
             self.wsjt_listener.reset_call_times()
         if self.window is not None:
             self.window.clear_table()
+        if self._grayline_view is not None:
+            self._grayline_view.clear_spots()
         if self._mqtt_listener is not None and self.topic:
             self._mqtt_listener.resubscribe(self.topic)
             print(f"Restarted — subscribed to: {self.topic}")
@@ -1055,6 +1059,20 @@ class DXSpotter:
             else:
                 self.window.set_wsjt_status(f"WSJT-X :{port} {CONNECTED}", ok=True)
 
+    def _build_grayline_view(self) -> None:
+        # Build the Grayline map pane (the map files must be present).
+        assert self.window is not None and self.args is not None
+        self._grayline_view = GraylineView(
+            self.my_grid,
+            log_loader=lambda: read_qso_records(self._config),
+            spots_provider=self.window.visible_spots,
+            mode=self._config.grayline_mode,
+            snr_history_provider=self.window.snr_history,
+            callinfo=self.cinfo,
+        )
+        self._grayline_view.set_max_range(self.args.range)
+        self.window.set_grayline_view(self._grayline_view)
+
     def _on_call_busy(self, call: str) -> None:
         """Called from WSJT-X listener thread when a CQ caller enters a QSO."""
         if self.window is not None:
@@ -1415,15 +1433,12 @@ class DXSpotter:
         self.window.set_log_info(self._log_info_text(cfg, self.adif_log))
         self.window.set_station_info(self.args.call or "", self.my_grid)
         self.window.update_paper_only_list(self._build_paper_only_list(self.adif_log))
-        self._grayline_view = GraylineView(
-            self.my_grid,
-            log_loader=lambda: read_qso_records(self._config),
-            spots_provider=self.window.visible_spots,
-            snr_history_provider=self.window.snr_history,
-            callinfo=self.cinfo,
-        )
-        self._grayline_view.set_max_range(self.args.range)
-        self.window.set_grayline_view(self._grayline_view)
+        if offer_map_download(None):
+            self._build_grayline_view()
+        else:
+            placeholder = MapFilesPlaceholder()
+            placeholder.map_files_ready.connect(self._build_grayline_view)
+            self.window.set_grayline_view(placeholder)
         self.window.show()
 
         if _first_run:
@@ -1605,6 +1620,8 @@ class DXSpotter:
         cfg.enable_skimmer_spots = s.get("enable_skimmer_spots", cfg.enable_skimmer_spots)
         cfg.criterion = self.window.get_criterion()
         cfg.display_filter = self.window.get_display_filter()
+        if self._grayline_view is not None:  # None: map files not downloaded
+            cfg.grayline_mode = self._grayline_view.mode
         save_config(cfg)
         print(f"Config saved to {config_path()}")
 
