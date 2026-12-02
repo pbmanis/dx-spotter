@@ -12,20 +12,30 @@ combines a pyqtgraph :class:`~pyqtgraph.dockarea.DockArea` layout with:
 All inter-component communication uses Qt signals so that MQTT / WSJT-X
 background threads can safely call into the UI via the signal/slot mechanism.
 """
+
 import argparse
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
-from PyQt6.QtWidgets import (
-    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QApplication,
-    QGroupBox, QFormLayout, QLabel, QRadioButton, QButtonGroup,
-    QTableWidget, QTableWidgetItem, QHeaderView, QToolBar, QSizePolicy, QToolTip,
-)
-from PyQt6.QtCore import pyqtSignal, Qt, QTimer
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QCursor, QFontDatabase, QKeySequence
-
-from version import __version__
-
-from pyqtgraph.dockarea import DockArea, Dock
+from PyQt6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QFormLayout,
+    QGroupBox,
+    QHeaderView,
+    QLabel,
+    QMainWindow,
+    QRadioButton,
+    QSizePolicy,
+    QTableWidget,
+    QTableWidgetItem,
+    QToolBar,
+    QToolTip,
+    QVBoxLayout,
+    QWidget,
+)
+from pyqtgraph.dockarea import Dock, DockArea
 from pyqtgraph.parametertree import Parameter, ParameterTree
 
 from band_map import BandMap
@@ -36,42 +46,57 @@ from get_propagation import (
     sun_times,
 )
 from snr_history import SnrHistory
-from spot_window import DataFilter, SpotTable, make_app_icon  # re-export make_app_icon
+from spot_window import DataFilter, SpotTable, make_app_icon  # noqa: F401 (re-exported)
+from version import __version__
 
-
-_BANDS = ['All', '160m', '80m', '60m', '40m', '30m', '20m',
-          '17m', '15m', '12m', '10m', '6m', '2m',
-          '1.25m', '70cm', '33cm', '23cm']
-_MODES = ['FT8', 'FT4', 'FT2', 'CW', 'SSB', 'FC', 'FCS', 'FT', 'RTTY', 'CS']
-_WSJT_FILTERS = ['CQ', 'all']
+_BANDS = [
+    "All",
+    "160m",
+    "80m",
+    "60m",
+    "40m",
+    "30m",
+    "20m",
+    "17m",
+    "15m",
+    "12m",
+    "10m",
+    "6m",
+    "2m",
+    "1.25m",
+    "70cm",
+    "33cm",
+    "23cm",
+]
+_MODES = ["FT8", "FT4", "FT2", "CW", "SSB", "FC", "FCS", "FT", "RTTY", "CS"]
+_WSJT_FILTERS = ["CQ", "all"]
 
 # Award criteria: internal key → display label (controls QSL column coloring only)
 _CRITERIA: list[tuple[str, str]] = [
-    ('5bd',     '5 Band DXCC  (80/40/20/15/10m)'),
-    ('warc',    'DXCC WARC  (30/17/12m)'),
-    ('cw',      'DXCC CW'),
-    ('mixed',   'DXCC Mixed'),
-    ('digital', 'DXCC Digital'),
-    ('ssb',     'DXCC SSB'),
-    ('6m',      'DXCC 6M'),
-    ('was',     'WAS (current band) (current grid)'),
+    ("5bd", "5 Band DXCC  (80/40/20/15/10m)"),
+    ("warc", "DXCC WARC  (30/17/12m)"),
+    ("cw", "DXCC CW"),
+    ("mixed", "DXCC Mixed"),
+    ("digital", "DXCC Digital"),
+    ("ssb", "DXCC SSB"),
+    ("6m", "DXCC 6M"),
+    ("was", "WAS (current band) (current grid)"),
 ]
-_DEFAULT_CRITERION = 'mixed'
+_DEFAULT_CRITERION = "mixed"
 
 # Display filter: controls which rows are visible in the spot table
 _DISPLAY_FILTERS: list[tuple[str, str]] = [
-    ('all',         'All'),
-    ("us_canada", 'US, AK, HI, VE)'),
-    ('dxcc_only',   'DXCC only  (no mainland US)'),
-    ('unconfirmed', 'Unconfirmed or New'),
+    ("all", "All"),
+    ("us_canada", "US, AK, HI, VE)"),
+    ("dxcc_only", "DXCC only  (no mainland US)"),
+    ("unconfirmed", "Unconfirmed or New"),
 ]
-_DEFAULT_DISPLAY_FILTER = 'all'
+_DEFAULT_DISPLAY_FILTER = "all"
 
 # Network Status Symbols
-CONNECTED = "\U0001F310"     # 🌐
-CONNECTING = "\U0001F4E1"    # 📡
-DISCONNECTED = "\U0001F6AB" # 🚫
-
+CONNECTED = "\U0001f310"  # 🌐
+CONNECTING = "\U0001f4e1"  # 📡
+DISCONNECTED = "\U0001f6ab"  # 🚫
 
 
 class MainWindow(QMainWindow):
@@ -121,21 +146,24 @@ class MainWindow(QMainWindow):
         → :meth:`~DXSpotter._show_telnet_info`.
     """
 
-    new_spot          = pyqtSignal(dict)   # MQTT/WSJT-X thread → table (thread-safe)
-    call_busy         = pyqtSignal(str)    # WSJT-X thread → dim call in table
-    call_active       = pyqtSignal(str)    # WSJT-X thread → undim call in table
-    snr_report        = pyqtSignal(str, str, int, float, str)  # listener threads → SNR history
-    restart_requested  = pyqtSignal()      # File → Restart → DXSpotter
-    settings_changed   = pyqtSignal(dict) # any param change → DXSpotter
-    criterion_changed  = pyqtSignal(str)  # award criteria radio button → DXSpotter
-    spot_activated     = pyqtSignal(dict) # double-click on spot row → DXSpotter
-    settings_requested = pyqtSignal()     # Preferences → DXSpotter
-    reload_log_requested = pyqtSignal()   # File → Reload Log → DXSpotter
+    new_spot = pyqtSignal(dict)  # MQTT/WSJT-X thread → table (thread-safe)
+    call_busy = pyqtSignal(str)  # WSJT-X thread → dim call in table
+    call_active = pyqtSignal(str)  # WSJT-X thread → undim call in table
+    snr_report = pyqtSignal(str, str, int, float, str)  # listener threads → SNR history
+    restart_requested = pyqtSignal()  # File → Restart → DXSpotter
+    settings_changed = pyqtSignal(dict)  # any param change → DXSpotter
+    criterion_changed = pyqtSignal(str)  # award criteria radio button → DXSpotter
+    spot_activated = pyqtSignal(dict)  # double-click on spot row → DXSpotter
+    settings_requested = pyqtSignal()  # Preferences → DXSpotter
+    reload_log_requested = pyqtSignal()  # File → Reload Log → DXSpotter
     telnet_info_requested = pyqtSignal(int)  # right-click T1-T4 label → DXSpotter
 
-    def __init__(self, initial_args: argparse.Namespace,
-                 initial_criterion: str = 'mixed',
-                 initial_display_filter: str = 'all') -> None:
+    def __init__(
+        self,
+        initial_args: argparse.Namespace,
+        initial_criterion: str = "mixed",
+        initial_display_filter: str = "all",
+    ) -> None:
         """Create the main window and all child widgets.
 
         Parameters
@@ -199,10 +227,10 @@ class MainWindow(QMainWindow):
 
         # ── Status bar ────────────────────────────────────────────────────────
         # Status labels are all disconnected until setup is complete and connections are established.
-        self._sb_t1   = QLabel(f"T1: {DISCONNECTED}")
-        self._sb_t2   = QLabel(f"T2: {DISCONNECTED}")
-        self._sb_t3   = QLabel(f"T3: {DISCONNECTED}")
-        self._sb_t4   = QLabel(f"T4: {DISCONNECTED}")
+        self._sb_t1 = QLabel(f"T1: {DISCONNECTED}")
+        self._sb_t2 = QLabel(f"T2: {DISCONNECTED}")
+        self._sb_t3 = QLabel(f"T3: {DISCONNECTED}")
+        self._sb_t4 = QLabel(f"T4: {DISCONNECTED}")
         self._sb_pskr = QLabel(f"PSKR: {DISCONNECTED}")
         self._sb_wsjt = QLabel(f"WSJT-X: {DISCONNECTED}")
         self._sb_t1.setStyleSheet("padding: 0 6px; color: #888888;")
@@ -211,7 +239,12 @@ class MainWindow(QMainWindow):
         self._sb_t4.setStyleSheet("padding: 0 6px; color: #888888;")
         self._sb_pskr.setStyleSheet("padding: 0 6px; color: #888888;")
         self._sb_wsjt.setStyleSheet("padding: 0 6px;")
-        self._sb_telnet = {1: self._sb_t1, 2: self._sb_t2, 3: self._sb_t3, 4: self._sb_t4}
+        self._sb_telnet = {
+            1: self._sb_t1,
+            2: self._sb_t2,
+            3: self._sb_t3,
+            4: self._sb_t4,
+        }
         # Right-click on a T1-T4 label asks DXSpotter for that cluster's details
         for index, label in self._sb_telnet.items():
             label.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -222,26 +255,26 @@ class MainWindow(QMainWindow):
         # Rig-control indicator — pinned to the LEFT side of the status bar.
         self._sb_rig = QLabel("Rig: off")
         self._sb_rig.setStyleSheet("padding: 0 6px; color: #888888;")
-        self.statusBar().addWidget(self._sb_rig)            # left: rig control
+        self.statusBar().addWidget(self._sb_rig)  # left: rig control
 
-        self.statusBar().addPermanentWidget(self._sb_t1)    # right: T1
-        self.statusBar().addPermanentWidget(self._sb_t2)    # right: T2
-        self.statusBar().addPermanentWidget(self._sb_t3)    # right: T3
-        self.statusBar().addPermanentWidget(self._sb_t4)    # right: T4
+        self.statusBar().addPermanentWidget(self._sb_t1)  # right: T1
+        self.statusBar().addPermanentWidget(self._sb_t2)  # right: T2
+        self.statusBar().addPermanentWidget(self._sb_t3)  # right: T3
+        self.statusBar().addPermanentWidget(self._sb_t4)  # right: T4
         self.statusBar().addPermanentWidget(self._sb_pskr)  # right: PSKR
         self.statusBar().addPermanentWidget(self._sb_wsjt)  # right: WSJT-X
 
-        left_dock    = Dock("Settings",      size=(300, 700))
-        right_dock   = Dock("Spots",         size=(1100, 525))
-        self._grayline_dock = Dock("Grayline", size=(1100, 525))
-        paper_dock   = Dock("Paper QSL Only", size=(1100, 525))
-        bandmap_dock = Dock("Band Map",      size=(1100, 175))
-        area.addDock(left_dock,    'left')
-        area.addDock(right_dock,   'right',  relativeTo=left_dock)
+        left_dock = Dock("Settings", size=(300, 700))
+        right_dock = Dock("Spots", size=(1100, 525))
+        self._grayline_dock = Dock("World Map", size=(1100, 525))
+        paper_dock = Dock("Paper QSL Only", size=(1100, 525))
+        bandmap_dock = Dock("Band Map", size=(1100, 175))
+        area.addDock(left_dock, "left")
+        area.addDock(right_dock, "right", relativeTo=left_dock)
         # 'below' tabs each dock after its neighbor: Spots, Grayline, Paper QSL Only
-        area.addDock(self._grayline_dock, 'below', relativeTo=right_dock)
-        area.addDock(paper_dock,   'below',  relativeTo=self._grayline_dock)
-        area.addDock(bandmap_dock, 'bottom', relativeTo=right_dock)
+        area.addDock(self._grayline_dock, "below", relativeTo=right_dock)
+        area.addDock(paper_dock, "below", relativeTo=self._grayline_dock)
+        area.addDock(bandmap_dock, "bottom", relativeTo=right_dock)
         right_dock.raiseDock()  # make the Spots dock the default visible one
 
         # ── build pyqtgraph Parameter tree
@@ -254,7 +287,7 @@ class MainWindow(QMainWindow):
 
         # ── Award criteria radio buttons
         criteria_box = QGroupBox("Award Criteria")
-        crit_layout  = QVBoxLayout(criteria_box)
+        crit_layout = QVBoxLayout(criteria_box)
         crit_layout.setContentsMargins(6, 4, 6, 4)
         crit_layout.setSpacing(2)
 
@@ -265,9 +298,9 @@ class MainWindow(QMainWindow):
             if key == initial_criterion:
                 rb.setChecked(True)
             self._crit_group.addButton(rb)
-            rb.setProperty('criterion', key)
+            rb.setProperty("criterion", key)
             crit_layout.addWidget(rb)
-            if key == 'was':
+            if key == "was":
                 self._was_rb = rb
 
         self._crit_group.buttonClicked.connect(self._on_criterion_clicked)
@@ -285,24 +318,26 @@ class MainWindow(QMainWindow):
             if key == initial_display_filter:
                 rb.setChecked(True)
             self._display_filter_group.addButton(rb)
-            rb.setProperty('display_filter', key)
+            rb.setProperty("display_filter", key)
             df_layout.addWidget(rb)
 
-        self._display_filter_group.buttonClicked.connect(self._on_display_filter_clicked)
+        self._display_filter_group.buttonClicked.connect(
+            self._on_display_filter_clicked
+        )
 
         # ── Reports panel ────────────────────────────────────────────────────
         reports_box = QGroupBox("Reports")
         rpt_layout = QFormLayout(reports_box)
         rpt_layout.setContentsMargins(4, 4, 4, 4)
         rpt_layout.setSpacing(2)
-        self._lbl_psk    = QLabel("0")
-        self._lbl_wsjt   = QLabel("0")
+        self._lbl_psk = QLabel("0")
+        self._lbl_wsjt = QLabel("0")
         self._lbl_telnet = QLabel("T1   0 T2   0 T3   0 T4   0")
-        self._lbl_total  = QLabel("0")
+        self._lbl_total = QLabel("0")
         rpt_layout.addRow("PSK:", self._lbl_psk)
-        rpt_layout.addRow("WSJT-X:",       self._lbl_wsjt)
-        rpt_layout.addRow("Telnet:",       self._lbl_telnet)
-        rpt_layout.addRow("Total:",        self._lbl_total)
+        rpt_layout.addRow("WSJT-X:", self._lbl_wsjt)
+        rpt_layout.addRow("Telnet:", self._lbl_telnet)
+        rpt_layout.addRow("Total:", self._lbl_total)
 
         left_widget = QWidget()
         left_layout = QVBoxLayout(left_widget)
@@ -324,7 +359,7 @@ class MainWindow(QMainWindow):
         self._snr_history = SnrHistory()
         self.snr_report.connect(self._on_snr_report)
         self._spot_table.spot_activated.connect(self.spot_activated)
-        if initial_display_filter != 'all':
+        if initial_display_filter != "all":
             self._spot_table.set_display_filter(initial_display_filter)
 
         # ── Band map ──────────────────────────────────────────────────────────
@@ -333,7 +368,7 @@ class MainWindow(QMainWindow):
         self.new_spot.connect(self._band_map.add_spot)
         self._band_map.spot_activated.connect(self.spot_activated)
         self._band_map.set_band(initial_args.band)
-        if initial_display_filter != 'all':
+        if initial_display_filter != "all":
             self._band_map.set_display_filter(initial_display_filter)
 
         # ── Paper QSL-only list ───────────────────────────────────────────────
@@ -342,7 +377,9 @@ class MainWindow(QMainWindow):
         self._paper_table = QTableWidget(0, len(_PAPER_COLS))
         self._paper_table.setHorizontalHeaderLabels(_PAPER_COLS)
         self._paper_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self._paper_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self._paper_table.setSelectionBehavior(
+            QTableWidget.SelectionBehavior.SelectRows
+        )
         self._paper_table.setAlternatingRowColors(True)
         self._paper_table.setSortingEnabled(True)
         _vh = self._paper_table.verticalHeader()
@@ -400,53 +437,88 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _clear_action_labels(pt: ParameterTree) -> None:
         def _visit(item) -> None:
-            if getattr(getattr(item, 'param', None), 'type', lambda: None)() == 'action':
-                item.setText(0, '')
+            if (
+                getattr(getattr(item, "param", None), "type", lambda: None)()
+                == "action"
+            ):
+                item.setText(0, "")
             for i in range(item.childCount()):
                 _visit(item.child(i))
+
         _visit(pt.invisibleRootItem())
 
     @staticmethod
     def _build_params(args: argparse.Namespace) -> Parameter:
-        return Parameter.create(name='root', type='group', children=[
-            dict(name='Data Filters', type='group', children=[
-                dict(name='Band',      type='list', limits=_BANDS,
-                     value=args.band or '10m'),
-                dict(name='Mode',      type='list', limits=_MODES,
-                     value=args.mode or 'FC'),
-                dict(name='Decode Filter', type='list', limits=_WSJT_FILTERS,
-                     value=getattr(args, 'wsjt_filter', 'CQ'),
-                     tip='WSJT-X: CQ=CQ calls only, all=all decodes, me=calls to my call'),
-                dict(name='Max Range (km)', type='int',
-                     value=args.range or 0, min=0,
-                     tip='0 = no range limit'),
-                dict(name='Max Spot Age (min)', type='int',
-                     value=getattr(args, 'max_spot_age', 30), min=0,
-                     tip='Remove spots older than this many minutes; 0 = keep forever'),
-                dict(name='Enable Skimmer Spots', type='bool',
-                     value=getattr(args, 'enable_skimmer_spots', False),
-                     tip='Show spots from skimmer reporters (callsign ending in -#)'),
-            ]),
-        ])
+        return Parameter.create(
+            name="root",
+            type="group",
+            children=[
+                dict(
+                    name="Data Filters",
+                    type="group",
+                    children=[
+                        dict(
+                            name="Band",
+                            type="list",
+                            limits=_BANDS,
+                            value=args.band or "10m",
+                        ),
+                        dict(
+                            name="Mode",
+                            type="list",
+                            limits=_MODES,
+                            value=args.mode or "FC",
+                        ),
+                        dict(
+                            name="Decode Filter",
+                            type="list",
+                            limits=_WSJT_FILTERS,
+                            value=getattr(args, "wsjt_filter", "CQ"),
+                            tip="WSJT-X: CQ=CQ calls only, all=all decodes, me=calls to my call",
+                        ),
+                        dict(
+                            name="Max Range (km)",
+                            type="int",
+                            value=args.range or 0,
+                            min=0,
+                            tip="0 = no range limit",
+                        ),
+                        dict(
+                            name="Max Spot Age (min)",
+                            type="int",
+                            value=getattr(args, "max_spot_age", 30),
+                            min=0,
+                            tip="Remove spots older than this many minutes; 0 = keep forever",
+                        ),
+                        dict(
+                            name="Enable Skimmer Spots",
+                            type="bool",
+                            value=getattr(args, "enable_skimmer_spots", False),
+                            tip="Show spots from skimmer reporters (callsign ending in -#)",
+                        ),
+                    ],
+                ),
+            ],
+        )
 
     def _collect_settings(self) -> dict:
         # Read all parameter-tree values into a flat dict consumed by
         # DXSpotter._apply_settings.  'All' band is mapped to None.
-        df       = self._params.child('Data Filters')
-        band_str = df.child('Band').value()
-        range_km = df.child('Max Range (km)').value()
+        df = self._params.child("Data Filters")
+        band_str = df.child("Band").value()
+        range_km = df.child("Max Range (km)").value()
         return {
-            'band':         None if band_str == 'All' else band_str,
-            'mode':         df.child('Mode').value(),
-            'range':        range_km if range_km > 0 else None,
-            'wsjt_filter':  df.child('Decode Filter').value(),
-            'max_spot_age': df.child('Max Spot Age (min)').value(),
-            'enable_skimmer_spots': df.child('Enable Skimmer Spots').value(),
+            "band": None if band_str == "All" else band_str,
+            "mode": df.child("Mode").value(),
+            "range": range_km if range_km > 0 else None,
+            "wsjt_filter": df.child("Decode Filter").value(),
+            "max_spot_age": df.child("Max Spot Age (min)").value(),
+            "enable_skimmer_spots": df.child("Enable Skimmer Spots").value(),
         }
 
     def _on_params_changed(self, _root, changes) -> None:
         for _param, change, _data in changes:
-            if change == 'value':
+            if change == "value":
                 self._update_was_label()
                 self.settings_changed.emit(self._collect_settings())
                 return
@@ -454,7 +526,7 @@ class MainWindow(QMainWindow):
     def _update_clock(self) -> None:
         # refresh the GMT clock in the top toolbar, called every second, and
         # the sunrise/sunset label each minute (relative times, new date)
-        self._clock_label.setText(datetime.now(timezone.utc).strftime("%H:%M:%S") + "Z")
+        self._clock_label.setText(datetime.now(UTC).strftime("%H:%M:%S") + "Z")
         minute: str = datetime.now().strftime("%Y%m%d%H%M")
         if self._sun_minute is not None and minute != self._sun_minute:
             self._update_sun_times()
@@ -472,7 +544,7 @@ class MainWindow(QMainWindow):
         except ValueError:
             self._sun_label.setText("")
             return
-        utc_noon: datetime = local_noon.astimezone(timezone.utc)
+        utc_noon: datetime = local_noon.astimezone(UTC)
         utc_midnight: datetime = utc_noon.replace(hour=0)
         times: dict[str, float | None] = sun_times(lat, lon, utc_noon)
         parts: list[str] = []
@@ -493,17 +565,17 @@ class MainWindow(QMainWindow):
     def _update_was_label(self) -> None:
         if self._was_rb is None:
             return
-        band = self._params.child('Data Filters').child('Band').value()
-        label = f"WAS (all bands)" if band == 'All' else f"WAS ({band})"
+        band = self._params.child("Data Filters").child("Band").value()
+        label = "WAS (all bands)" if band == "All" else f"WAS ({band})"
         self._was_rb.setText(label)
 
     def _on_criterion_clicked(self, button: QRadioButton) -> None:
-        key = button.property('criterion')
+        key = button.property("criterion")
         if key:
             self.criterion_changed.emit(key)
 
     def _on_display_filter_clicked(self, button: QRadioButton) -> None:
-        key = button.property('display_filter')
+        key = button.property("display_filter")
         if key:
             self._spot_table.set_display_filter(key)
             self._band_map.set_display_filter(key)
@@ -542,8 +614,14 @@ class MainWindow(QMainWindow):
             f"T1: {telnet1_count:>3}  T2: {telnet2_count:>3}  "
             f"T3: {telnet3_count:>3}  T4: {telnet4_count:>3}"
         )
-        total = (psk_count + wsjt_count + telnet1_count + telnet2_count
-                 + telnet3_count + telnet4_count)
+        total = (
+            psk_count
+            + wsjt_count
+            + telnet1_count
+            + telnet2_count
+            + telnet3_count
+            + telnet4_count
+        )
         self._lbl_total.setText(str(total))
 
     def clear_table(self) -> None:
@@ -557,7 +635,7 @@ class MainWindow(QMainWindow):
     ) -> None:
         # Record the report; a WSJT-X decode also updates the call's table row.
         self._snr_history.add(call, unix_time, snr, source)
-        if source == 'wsjt':
+        if source == "wsjt":
             self._spot_table.update_snr(call, band, snr)
 
     def snr_history(self, call: str) -> list[tuple[float, int, str]]:
@@ -627,7 +705,7 @@ class MainWindow(QMainWindow):
         """
         for btn in self._crit_group.buttons():
             if btn.isChecked():
-                return btn.property('criterion')
+                return btn.property("criterion")
         return _DEFAULT_CRITERION
 
     def set_criterion(self, key: str) -> None:
@@ -640,7 +718,7 @@ class MainWindow(QMainWindow):
             found among the radio buttons.
         """
         for btn in self._crit_group.buttons():
-            if btn.property('criterion') == key:
+            if btn.property("criterion") == key:
                 btn.setChecked(True)
                 self.criterion_changed.emit(key)
                 return
@@ -656,7 +734,7 @@ class MainWindow(QMainWindow):
         """
         for btn in self._display_filter_group.buttons():
             if btn.isChecked():
-                return btn.property('display_filter')
+                return btn.property("display_filter")
         return _DEFAULT_DISPLAY_FILTER
 
     def set_grayline_view(self, view: QWidget) -> None:
@@ -665,8 +743,14 @@ class MainWindow(QMainWindow):
         Parameters
         ----------
         view : QWidget
-            The :class:`~grayline_view.GraylineView` built by DXSpotter.
+            The :class:`~grayline_view.GraylineView` built by DXSpotter, or
+            the :class:`~grayline_view.MapFilesPlaceholder` shown until the
+            map files are downloaded.  Replaces the widget placed earlier.
         """
+        for old in self._grayline_dock.widgets:
+            old.hide()
+            old.deleteLater()
+        self._grayline_dock.widgets.clear()
         self._grayline_dock.addWidget(view)
 
     def visible_spots(self) -> list[dict]:
@@ -694,23 +778,25 @@ class MainWindow(QMainWindow):
         self._paper_table.setRowCount(0)
         for row, entry in enumerate(entries):
             self._paper_table.insertRow(row)
-            date_raw = entry.get('date', '')
+            date_raw = entry.get("date", "")
             date_display = (
                 f"{date_raw[:4]}-{date_raw[4:6]}-{date_raw[6:8]}"
-                if len(date_raw) == 8 else date_raw
+                if len(date_raw) == 8
+                else date_raw
             )
-            time_raw = entry.get('time', '')
+            time_raw = entry.get("time", "")
             time_display = (
-                f"{time_raw[:2]}:{time_raw[2:4]}Z"
-                if len(time_raw) >= 4 else time_raw
+                f"{time_raw[:2]}:{time_raw[2:4]}Z" if len(time_raw) >= 4 else time_raw
             )
-            for col, text in enumerate([
-                entry.get('country', ''),
-                entry.get('call', ''),
-                date_display,
-                time_display,
-                entry.get('band', '').lower(),
-            ]):
+            for col, text in enumerate(
+                [
+                    entry.get("country", ""),
+                    entry.get("call", ""),
+                    date_display,
+                    time_display,
+                    entry.get("band", "").lower(),
+                ]
+            ):
                 item = QTableWidgetItem(text)
                 item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
                 self._paper_table.setItem(row, col, item)
@@ -768,7 +854,7 @@ class MainWindow(QMainWindow):
         """
         if ok is True:
             color = "#55cc55"
-        elif ok == 'warn':
+        elif ok == "warn":
             color = "#cccc44"
         elif ok is False:
             color = "#cc8800"
@@ -792,7 +878,7 @@ class MainWindow(QMainWindow):
         """
         if ok is True:
             color = "#55cc55"
-        elif ok == 'warn':
+        elif ok == "warn":
             color = "#cccc44"
         elif ok is False:
             color = "#cc4444"

@@ -79,6 +79,9 @@ class AppConfig:
     display_filter : str
         Row visibility filter: ``'all'``, ``'dxcc_only'``, or
         ``'unconfirmed'``.
+    grayline_mode : str
+        "Show" mode of the World Map pane at the last quit: ``'Log'`` or
+        ``'Spots'``.
     rx_grid_prefixes : list[str]
         Two-character Maidenhead grid prefixes used to restrict PSK Reporter
         spots to those reported by stations in the operator's region.  Only
@@ -219,6 +222,7 @@ class AppConfig:
     wsjt_show_decodes: bool = True
     criterion: str = "mixed"
     display_filter: str = "all"
+    grayline_mode: str = "Log"
     rx_grid_prefixes: list[str] = field(
         default_factory=lambda: ["FM", "FN", "FL", "EL", "EN", "EM"]
     )
@@ -345,6 +349,7 @@ def load_config() -> AppConfig:
     ui = data.get("ui", {})
     cfg.criterion = str(ui.get("criterion", cfg.criterion))
     cfg.display_filter = str(ui.get("display_filter", cfg.display_filter))
+    cfg.grayline_mode = str(ui.get("grayline_mode", cfg.grayline_mode))
 
     rig = data.get("rig", {})
     cfg.rig_control_enabled = bool(
@@ -447,6 +452,7 @@ wsjt_no_spot_mins  = {cfg.wsjt_no_spot_mins}
 [ui]
 criterion      = "{cfg.criterion}"
 display_filter = "{cfg.display_filter}"
+grayline_mode  = "{cfg.grayline_mode}"
 
 [rig]
 rig_control_enabled    = {"true" if cfg.rig_control_enabled else "false"}

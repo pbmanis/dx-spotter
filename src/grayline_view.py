@@ -13,7 +13,12 @@ the operator in one of two modes, chosen with the "Show" control:
   (circle) in the row's table color; the table's grays are drawn in
   :data:`SALIENT_GRAY_COLOR` so they stand out on the map.  The path (short
   or long) is chosen with :func:`find_grayline_qsos.classify_path` from the
-  reporter's location at the spot time.
+  reporter's location at the spot time.  The table keeps one row per call,
+  and a newer spot may replace a drawable one with one that cannot be drawn
+  (e.g. a cluster spotter of unknown location), so each call's last drawable
+  spot is remembered and drawn instead while the call is in the table, and
+  for :data:`SPOT_PERSIST_MINUTES` after it was last heard once it has left
+  the table (expired or filtered out).
 
 In both modes paths are thin unless the DX station is near its sunrise or
 sunset, then up to 3 times wider
@@ -30,6 +35,11 @@ In Spots mode a command-click on paths (lines or end markers) pops up a plot
 of the recent WSJT-X, PSK Reporter and cluster SNR reports of their DX
 stations (:class:`~snr_history.SnrHistoryPopup`), one color per station.
 
+The map needs the Natural Earth GeoJSON files, which are not kept in the
+repository: :func:`offer_map_download` explains this and offers to download
+them, and :class:`MapFilesPlaceholder` stands in for the map until they are
+present.
+
 The "Day/Night" checkbox shades the night side of the Earth
 (:meth:`world_map.WorldMapWidget.set_night_shading`) for the time of the last
 redraw, shown in the title.
@@ -39,15 +49,20 @@ from __future__ import annotations
 
 import datetime
 import threading
+import time
 from typing import Callable
 
 import pyqtgraph as pg
 from pyhamtools import Callinfo
-from PyQt6.QtCore import QPoint, QTimer, pyqtSignal
+from PyQt6.QtCore import QPoint, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QShowEvent
 from PyQt6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
+    QLabel,
+    QMessageBox,
+    QProgressDialog,
     QPushButton,
     QSpinBox,
     QVBoxLayout,
@@ -57,6 +72,8 @@ from PyQt6.QtWidgets import (
 import fcc_db
 from adif_log import QsoRecord
 from find_grayline_qsos import (
+    APPROX_MARK,
+    APPROXIMATE_SOURCES,
     GRAYLINE_BANDS,
     HOME_GRID,
     MAP_BANDS,
@@ -80,7 +97,13 @@ from get_propagation import (
 )
 from snr_history import SnrHistoryPopup
 from spot_window import snr_text
-from world_map import WorldMapWidget
+from tools.fetch_naturalearth import (
+    NATURAL_EARTH_FILES,
+    NATURAL_EARTH_REPO,
+    download_files,
+    missing_files,
+)
+from world_map import NATURAL_EARTH_DIR, WorldMapWidget
 
 MODES: tuple[str, ...] = ("Log", "Spots")
 # Log-mode date ranges: label -> look-back period from now (None: whole log)
@@ -104,7 +127,135 @@ SPOT_THIN_STYLE: tuple[float, float, float] = (0.7, 3.0, 10.0)
 # because dark gray is hard to see on the map.
 GRAY_SATURATION_MAX: int = 40
 SALIENT_GRAY_COLOR: str = "#000000"
+# Spot modes whose tip shows the audio offset (dHz) instead of the frequency
+OFFSET_MODES: frozenset[str] = frozenset({"FT8", "FT4", "FT2"})
 SPOT_LEGEND_COLOR: str = SALIENT_GRAY_COLOR
+# A call's last drawable spot stays on the map at least this long after the
+# call was last heard, even if the call has left the Spots table.
+SPOT_PERSIST_MINUTES: float = 5.0
+
+
+class _DownloadCanceled(Exception):
+    # Raised from the download progress hook when the user cancels.
+    pass
+
+
+def _map_files_text(missing: list[str]) -> str:
+    # Why the map files are needed and where they come from.
+    size_mb: float = sum(NATURAL_EARTH_FILES[name] for name in missing) / 1e6
+    return (
+        "The Grayline pane draws a world map from Natural Earth map data"
+        " (land, lakes, coastlines, country and state borders, place names)."
+        " These files are not included with DX Spotter because they are too"
+        " large for its source repository.\n\n"
+        f"{len(missing)} map file{'s' if len(missing) != 1 else ''} (about {size_mb:.0f} MB, public domain) can be"
+        f" downloaded from {NATURAL_EARTH_REPO} into {NATURAL_EARTH_DIR}."
+    )
+
+
+def map_files_missing() -> list[str]:
+    """Return the Natural Earth map files that still need to be downloaded.
+
+    Returns
+    -------
+    list of str
+        File names without the ``.geojson`` extension; empty when the map
+        can be drawn.
+    """
+    return missing_files(NATURAL_EARTH_DIR)
+
+
+def offer_map_download(parent: QWidget | None, ask: bool = True) -> bool:
+    """Download the missing Natural Earth map files, asking the user first.
+
+    Explains why the files are needed and where they come from, then (if the
+    user agrees) downloads them with a cancelable progress dialog.
+
+    Parameters
+    ----------
+    parent : QWidget or None
+        Parent of the dialogs.
+    ask : bool, optional
+        Ask before downloading; False when the user has already asked for the
+        download (e.g. with the placeholder's button).
+
+    Returns
+    -------
+    bool
+        True if all map files are present afterwards.
+    """
+    missing: list[str] = map_files_missing()
+    if not missing:
+        return True
+    if ask:
+        answer = QMessageBox.question(
+            parent,
+            "Download map files?",
+            f"{_map_files_text(missing)}\n\nDownload them now? Without them the"
+            " Grayline pane has no map; it can also be downloaded later from"
+            " that pane.",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return False
+    total: int = sum(NATURAL_EARTH_FILES[name] for name in missing)
+    dialog: QProgressDialog = QProgressDialog(
+        "Downloading Natural Earth map files…", "Cancel", 0, total, parent
+    )
+    dialog.setWindowTitle("Map files")
+    dialog.setWindowModality(Qt.WindowModality.ApplicationModal)
+    dialog.setMinimumDuration(0)
+
+    def report(received: int) -> None:
+        dialog.setValue(received)
+        QApplication.processEvents()
+        if dialog.wasCanceled():
+            raise _DownloadCanceled
+
+    try:
+        download_files(missing, NATURAL_EARTH_DIR, progress=report)
+    except _DownloadCanceled:
+        return False
+    except OSError as exc:
+        QMessageBox.warning(
+            parent, "Map download failed", f"The map files were not downloaded:\n{exc}"
+        )
+        return False
+    finally:
+        dialog.close()
+    return True
+
+
+class MapFilesPlaceholder(QWidget):
+    """Stand-in for the Grayline map while the Natural Earth files are missing.
+
+    Explains why the map is missing and offers a button to download the
+    files.
+
+    Parameters
+    ----------
+    parent : QWidget or None, optional
+        Parent widget.
+    """
+
+    # The map files were downloaded; the map can now be built
+    map_files_ready = pyqtSignal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        label: QLabel = QLabel(_map_files_text(map_files_missing()))
+        label.setWordWrap(True)
+        label.setMaximumWidth(600)
+        button: QPushButton = QPushButton("Download map files")
+        button.clicked.connect(self._on_download_clicked)
+        layout: QVBoxLayout = QVBoxLayout(self)
+        layout.addStretch()
+        layout.addWidget(label, alignment=Qt.AlignmentFlag.AlignHCenter)
+        layout.addWidget(button, alignment=Qt.AlignmentFlag.AlignHCenter)
+        layout.addStretch()
+
+    def _on_download_clicked(self) -> None:
+        if offer_map_download(self, ask=False):
+            self.map_files_ready.emit()
 
 
 def _reporter_location(spot: dict) -> tuple[float, float] | None:
@@ -132,24 +283,34 @@ def _spot_tip(
     reporter: tuple[float, float],
     target: tuple[float, float],
     result: GraylinePath | None,
-    by_prefix: bool,
+    approximate: bool,
 ) -> str:
-    # Click tip for a spot path: time, call, band, mode, SNR, reporter (de), a
-    # note when the DX has no grid (located by prefix), distance (LP: long
-    # path) and the sun at the DX station (sun_state_text).
+    # Click tip for a spot path: time, DX call and grid, the audio offset
+    # (FT8/FT4/FT2) or the frequency (other modes; the band if unknown), mode,
+    # SNR, reporter (de), distance (LP: long path) and the sun at the DX
+    # station (sun_state_text).  Without a usable DX grid (US state center or
+    # DXCC entity position) the grid is blank and the distance has APPROX_MARK.
+    mode: str = spot.get("md", "")
+    abs_freq_hz: int = spot.get("abs_freq_hz", 0)
+    if mode in OFFSET_MODES:
+        frequency: str = f"{spot.get('freq_offset', 0)} Hz"
+    elif abs_freq_hz > 0:
+        frequency = f"{abs_freq_hz / 1e6:.4f} MHz"
+    else:
+        frequency = spot.get("b", "")
     head: str = (
-        f"{when:%H:%M}Z  {spot['call']:<10} {spot.get('b', ''):>5}"
-        f" {spot.get('md', ''):<4} {snr_text(spot.get('rp', '')):>7}"
-        f"  de {spot.get('rc', ''):<9} {spot.get('rl', ''):<6}"
+        f"{when:%H:%M}Z  {spot['call']:<10}"
+        f" {'' if approximate else spot.get('loc', '')[:6]:<6}"
+        f" {frequency:>11} {mode:<4} {snr_text(spot.get('rp', '')):>7}"
+        f"  de {spot.get('rc', ''):<9}"
     )
-    if by_prefix:
-        head += "  DX by prefix"
     distance_km: float = (
         result.distance_km if result else great_circle_distance_km(reporter, target)
     )
     long_path: bool = result is not None and result.path == "long"
     return (
-        f"{head}  {distance_km:>6,.0f} km{' LP' if long_path else '   '}"
+        f"{head}  {(APPROX_MARK if approximate else '') + f'{distance_km:,.0f}':>7} km"
+        f"{' LP' if long_path else '   '}"
         f"  DX {sun_state_text(target, when)}"
     )
 
@@ -169,6 +330,9 @@ class GraylineView(QWidget):
         Returns the spots shown in the Spots table
         (:meth:`~main_window.MainWindow.visible_spots`).  Called from the Qt
         main thread.
+    mode : str, optional
+        Initial "Show" mode, one of :data:`MODES` (e.g. the mode saved at the
+        last quit); an unknown value falls back to the first mode.
     snr_history_provider : callable or None, optional
         Returns the recent ``(unix_time, snr, source)`` reports of a callsign
         (:meth:`~main_window.MainWindow.snr_history`), plotted on a
@@ -188,6 +352,7 @@ class GraylineView(QWidget):
         center_grid: str,
         log_loader: Callable[[], list[QsoRecord]],
         spots_provider: Callable[[], list[dict]],
+        mode: str = MODES[0],
         snr_history_provider: Callable[[str], list[tuple[float, int, str]]]
         | None = None,
         callinfo: Callinfo | None = None,
@@ -207,6 +372,12 @@ class GraylineView(QWidget):
         self._log_drawn: bool = False  # map shows the log for the current range
         # New map center from set_center_grid, applied at the next refresh
         self._pending_center: tuple[float, float] | None = None
+        # Spots mode: call -> (last drawable spot, reporter location, DX
+        # location and its source, time the call was last heard)
+        self._recent_spots: dict[
+            str,
+            tuple[dict, tuple[float, float], tuple[tuple[float, float], str], float],
+        ] = {}
 
         try:
             center: tuple[float, float] = maidenhead_to_latlon(center_grid)
@@ -218,6 +389,8 @@ class GraylineView(QWidget):
         )
         self._mode_box: QComboBox = QComboBox()
         self._mode_box.addItems(MODES)
+        if mode in MODES:
+            self._mode_box.setCurrentText(mode)
         self.world.add_control("Show", self._mode_box)
         refresh_button: QPushButton = QPushButton("Refresh")
         refresh_button.clicked.connect(self._on_refresh_clicked)
@@ -263,6 +436,11 @@ class GraylineView(QWidget):
         self._on_interval_changed(self._interval_box.value())
         self._on_mode_changed(self._mode_box.currentText())
 
+    @property
+    def mode(self) -> str:
+        """The current "Show" mode, one of :data:`MODES`."""
+        return self._mode_box.currentText()
+
     def set_callinfo(self, callinfo: Callinfo | None) -> None:
         """Replace the callsign lookup (e.g. after the CTY file is refreshed).
 
@@ -300,6 +478,14 @@ class GraylineView(QWidget):
             filter) hides the circle.
         """
         self.world.set_range_circle(range_km)
+
+    def clear_spots(self) -> None:
+        """Forget the remembered spots (e.g. when the Spots table is cleared).
+
+        The Spots-mode map is redrawn from the current table now.
+        """
+        self._recent_spots.clear()
+        self._refresh()
 
     def invalidate_log(self) -> None:
         """Discard the log analysis so it is redone from the reloaded log.
@@ -434,20 +620,46 @@ class GraylineView(QWidget):
         )
         self._log_drawn = True
 
-    def _draw_spots(self) -> None:
-        # Draw the Spots-table spots from reporter to DX, colored as the table.
-        self.world.clear_paths()
-        drawn: int = 0
-        near_sun: int = 0
-        for spot in self._spots_provider():
+    def _update_recent_spots(self) -> None:
+        # Remember the last drawable spot of each call in the table, with the
+        # call's current row color and last-heard time; forget calls that
+        # left the table more than SPOT_PERSIST_MINUTES after last heard.
+        shown: dict[str, dict] = {
+            spot["call"]: spot
+            for spot in self._spots_provider()
+            if spot.get("unix_time")
+        }
+        for call, spot in shown.items():
             reporter: tuple[float, float] | None = _reporter_location(spot)
             located: tuple[tuple[float, float], str] | None = worked_location(
-                spot["call"], spot.get("loc", ""), self._callinfo
+                call, spot.get("loc", ""), self._callinfo
             )
-            if reporter is None or located is None or not spot.get("unix_time"):
-                continue
+            if reporter is not None and located is not None:
+                self._recent_spots[call] = (spot, reporter, located, spot["unix_time"])
+            elif call in self._recent_spots:
+                drawn_spot, reporter, located, _ = self._recent_spots[call]
+                self._recent_spots[call] = (
+                    {**drawn_spot, "color": spot["color"]},
+                    reporter,
+                    located,
+                    spot["unix_time"],
+                )
+        cutoff: float = time.time() - SPOT_PERSIST_MINUTES * 60.0
+        self._recent_spots = {
+            call: entry
+            for call, entry in self._recent_spots.items()
+            if call in shown or entry[3] >= cutoff
+        }
+
+    def _draw_spots(self) -> None:
+        # Draw the remembered spots from reporter to DX, colored as the table.
+        self.world.clear_paths()
+        self._update_recent_spots()
+        drawn: int = 0
+        near_sun: int = 0
+        for spot, reporter, located, _ in self._recent_spots.values():
             target: tuple[float, float] = located[0]
-            by_prefix: bool = located[1] == "callsign"  # no usable DX grid
+            approximate: bool = located[1] in APPROXIMATE_SOURCES  # no usable grid
             when: datetime.datetime = datetime.datetime.fromtimestamp(
                 spot["unix_time"], datetime.UTC
             )
@@ -465,9 +677,9 @@ class GraylineView(QWidget):
                 _salient_color(spot["color"]),
                 width=width * factor,
                 marker_size=marker_size * factor,
-                tip=_spot_tip(spot, when, reporter, target, result, by_prefix),
+                tip=_spot_tip(spot, when, reporter, target, result, approximate),
                 z_value=z_value + factor,  # wider paths on top
-                open_end=by_prefix,
+                open_end=approximate,
                 key=spot["call"],
             )
             drawn += 1
