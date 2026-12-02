@@ -37,6 +37,8 @@ dependencies = [
 
 [project.scripts]
 dedup = "tools.adif_dedup:main"
+# Downloads the Natural Earth map files (not kept in the repository)
+fetch-naturalearth = "tools.fetch_naturalearth:main"
 
 
 [tool.pytest.ini_options]

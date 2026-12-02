@@ -71,6 +71,14 @@ urllib.request.urlretrieve(url, dest)
 print('    Saved:', dest)
 " "$PROJECT_ROOT/src/data/cty.plist"
 
+echo "=== Step 3b: Ensure Natural Earth map files are present ==="
+# Not kept in the repository (too large); downloaded on the first build after
+# asking the user.  The build stops here if they are missing and declined.
+if ! "$PYTHON" "$PROJECT_ROOT/src/tools/fetch_naturalearth.py"; then
+    echo "    Build stopped: the Natural Earth map files are required." >&2
+    exit 1
+fi
+
 echo "=== Step 4: Clean previous build artifacts ==="
 rm -rf "$PROJECT_ROOT/build" "$PROJECT_ROOT/dist"
 

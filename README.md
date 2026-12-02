@@ -30,6 +30,18 @@ The changes from the original:
 
 `uv sync`
 
+## Natural Earth map files
+
+The grayline world map uses Natural Earth GeoJSON files (public domain, about
+21 MB) from https://github.com/nvkelso/natural-earth-vector. They are too large
+to keep in this repository, so they are downloaded into `src/data/naturalearth/`:
+
+`uv run fetch-naturalearth`
+
+The command lists the missing files and asks before downloading. `./build_app.sh`
+runs the same check on the first build and stops if the files are missing and
+the download is declined.
+
 ## run:
 
 python src/pskspotter.py <optional command arguments>

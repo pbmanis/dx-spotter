@@ -194,7 +194,13 @@ def _join_lines(
 
 def _read_features(name: str) -> list[dict]:
     # Features of a Natural Earth GeoJSON file.
-    with (NATURAL_EARTH_DIR / f"{name}.geojson").open(encoding="utf-8") as file:
+    path: Path = NATURAL_EARTH_DIR / f"{name}.geojson"
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Natural Earth map file {path} is missing; download the map files"
+            " with 'uv run fetch-naturalearth' (see README)."
+        )
+    with path.open(encoding="utf-8") as file:
         return json.load(file)["features"]
 
 
