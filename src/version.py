@@ -14,4 +14,4 @@ version for the whole project.  Everything else derives from it:
 To release a new version, edit this line and nothing else.
 """
 
-__version__: str = "0.4.0.1"
+__version__: str = "0.4.1.0"

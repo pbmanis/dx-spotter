@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pyqtgraph as pg
 from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtWidgets import (
     QApplication,
@@ -107,6 +108,7 @@ class SettingsDialog(QDialog):
         pskr_reshow_secs: int = 300,
         pskr_no_spot_mins: int = 3,
         cty_path: str = "",
+        snr_plot_background: str = "black",
         parent=None,
     ) -> None:
         """Build and populate the settings dialog.
@@ -224,6 +226,9 @@ class SettingsDialog(QDialog):
         cty_path : str, optional
             Path to the current cached CTY plist file (used only for display).
             Default ``''``.
+        snr_plot_background : str, optional
+            Background color of the command-click SNR history plot (a Qt
+            color name or ``'#rrggbb'``).  Default ``'black'``.
         parent : QWidget or None, optional
             Optional Qt parent widget.
         """
@@ -290,6 +295,15 @@ class SettingsDialog(QDialog):
         self._grid_edit.setMaxLength(6)
         self._grid_edit.setPlaceholderText("e.g. FM05kw")
         station_form.addRow("My Grid Square:", self._grid_edit)
+
+        # ── Display ───────────────────────────────────────────────────────────
+        display_box = QGroupBox("Display")
+        display_form = QFormLayout(display_box)
+        self._snr_background_button = pg.ColorButton(color=snr_plot_background)
+        self._snr_background_button.setToolTip(
+            "Background of the SNR history plot (command-click on the World Map)"
+        )
+        display_form.addRow("SNR Plot Background:", self._snr_background_button)
 
         # ── WSJT-X network ───────────────────────────────────────────────────
         udp_box = QGroupBox("WSJT-X Network")
@@ -644,6 +658,7 @@ class SettingsDialog(QDialog):
         tab_log_layout = QVBoxLayout(tab_log)
         tab_log_layout.addWidget(src_box)
         tab_log_layout.addWidget(station_box)
+        tab_log_layout.addWidget(display_box)
         tab_log_layout.addStretch()
         tabs.addTab(tab_log, "Log & Station")
 
@@ -983,6 +998,11 @@ class SettingsDialog(QDialog):
     def pskr_no_spot_mins(self) -> int:
         """Minutes with no broker messages before the PSK Reporter indicator warns."""
         return self._pskr_no_spot_spin.value()
+
+    @property
+    def snr_plot_background(self) -> str:
+        """Background color chosen for the SNR history plot, as ``'#rrggbb'``."""
+        return self._snr_background_button.color().name()
 
     @property
     def cty_refreshed(self) -> bool:

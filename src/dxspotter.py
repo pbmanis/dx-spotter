@@ -32,6 +32,7 @@ from main_window import MainWindow, make_app_icon
 from mqtt_listener import MqttListener
 from rigctld_client import RigctldClient, is_available as rigctld_available
 from settings_dialog import SettingsDialog
+from spot_store import load_spot_data, save_spot_data
 from spot_window import DataFilter, snr_value
 from telnet_cluster import TelnetCluster
 from wsjtx_listener import WsjtxListener, freq_to_band
@@ -91,18 +92,6 @@ class DXSpotter:
         Parsed command-line arguments merged with config-file values.
     cinfo : Callinfo or None
         pyhamtools callsign lookup object (country file backend).
-    psk_counter : int
-        Number of PSK Reporter spots currently in the table.
-    wsjt_counter : int
-        Number of WSJT-X spots currently in the table.
-    telnet1_counter : int
-        Number of DX Cluster 1 spots currently in the table.
-    telnet2_counter : int
-        Number of DX Cluster 2 spots currently in the table.
-    telnet3_counter : int
-        Number of DX Cluster 3 spots currently in the table.
-    telnet4_counter : int
-        Number of DX Cluster 4 spots currently in the table.
     topic : str or None
         Active PSK Reporter MQTT subscription topic string.
     my_grid : str
@@ -132,12 +121,11 @@ class DXSpotter:
         """Initialize instance variables; call :meth:`run` to start the application."""
         self.args: argparse.Namespace | None = None
         self.cinfo: Callinfo | None = None
-        self.psk_counter: int = 0
-        self.wsjt_counter: int = 0
-        self.telnet1_counter: int = 0
-        self.telnet2_counter: int = 0
-        self.telnet3_counter: int = 0
-        self.telnet4_counter: int = 0
+        # Reports received, by band and source ('psk', 'wsjt', 'telnet1', ...),
+        # for the Reports panel; filtered and repeated reports included, and
+        # unchanged when spots expire.  The total numbers the spots.
+        self._report_counts: dict[str, dict[str, int]] = {}
+        self._report_total: int = 0
         self.topic: str | None = None
         self.my_grid: str = "FM05kw"
         self.window: MainWindow | None = None
@@ -337,9 +325,10 @@ class DXSpotter:
 
     def _apply_settings(self, settings: dict) -> None:
         # Apply a settings dict emitted by MainWindow.settings_changed.
-        # Resubscribes MQTT and clears the table if the band changed.  Mode,
-        # range, decode filter and skimmer settings are display-time filters
-        # (no clear); the WSJT-X listener is reconfigured as needed.
+        # Resubscribes MQTT if the band changed.  Band, mode, range, decode
+        # filter and skimmer settings are display-time filters (no clear;
+        # each band keeps its spots); the WSJT-X listener is reconfigured as
+        # needed.
         assert self.args is not None
 
         old_band = self.args.band
@@ -361,21 +350,13 @@ class DXSpotter:
             self.topic = new_topic
             self._mqtt_listener.resubscribe(self.topic)
 
-        # Clear table and reset counters when the band changes
+        # Each band keeps its spots: the new band's spots are shown again by
+        # the band data filter (_push_data_filter).  Reset the reshow gates
+        # so the new band's stations are shown promptly.
         if self.args.band != old_band:
-            self.psk_counter = 0
-            self.wsjt_counter = 0
-            self.telnet1_counter = 0
-            self.telnet2_counter = 0
-            self.telnet3_counter = 0
-            self.telnet4_counter = 0
             self._psk_call_times.clear()
             if self.wsjt_listener is not None:
                 self.wsjt_listener.reset_call_times()
-            if self.window is not None:
-                self.window.clear_table()
-            if self._grayline_view is not None:
-                self._grayline_view.clear_spots()
 
         # When the band changes, QSY the radio via rigctld
         if self.args.band != old_band and self.args.band is not None:
@@ -428,6 +409,7 @@ class DXSpotter:
             return
         self.window.set_data_filter(
             DataFilter(
+                band=self.args.band,
                 modes=self._MODE_FILTER.get((self.args.mode or "").upper()),
                 max_range_km=self.args.range,
                 decode_filter=self.args.wsjt_filter or "CQ",
@@ -439,12 +421,8 @@ class DXSpotter:
 
     def _restart(self) -> None:
         """Clear the table and re-subscribe to the current topic."""
-        self.psk_counter = 0
-        self.wsjt_counter = 0
-        self.telnet1_counter = 0
-        self.telnet2_counter = 0
-        self.telnet3_counter = 0
-        self.telnet4_counter = 0
+        self._report_counts.clear()
+        self._report_total = 0
         self._psk_call_times.clear()
         if self.wsjt_listener is not None:
             self.wsjt_listener.reset_call_times()
@@ -484,7 +462,7 @@ class DXSpotter:
             Invoked from the Paho network thread; emits via a queued Qt signal.
         """
         assert self.args is not None
-        self.psk_counter += 1
+        total: int = self._count_report(payload["b"], "psk")
         timestamp = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(payload["t"]))
         scall = payload["sc"].replace(".", "/")
 
@@ -534,7 +512,12 @@ class DXSpotter:
         # report is how the reporter hears this station, not the reverse.
         if direction == "RX" and isinstance(payload["rp"], (int, float)):
             self._emit_snr_report(
-                call, payload["b"], int(payload["rp"]), payload["t"], "psk"
+                call,
+                payload["b"],
+                int(payload["rp"]),
+                payload["t"],
+                "psk",
+                payload["md"],
             )
 
         now = time.time()
@@ -543,8 +526,6 @@ class DXSpotter:
         self._psk_call_times[call] = now
 
         dxcc = self.get_dxcc(call)
-
-        total = self.psk_counter + self.wsjt_counter
 
         if self.args.terminal:
             print(
@@ -602,8 +583,6 @@ class DXSpotter:
         if not self._config.wsjt_show_decodes:
             return
 
-        self.wsjt_counter += 1
-
         country = self.get_country_text(dx_call)
 
         dist_km = 0
@@ -616,7 +595,7 @@ class DXSpotter:
         # so the station is reachable by definition regardless of km distance.
 
         dxcc = self.get_dxcc(dx_call)
-        total = self.psk_counter + self.wsjt_counter
+        total: int = self._report_total  # this decode was counted in _on_wsjt_decode
         timestamp = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(unix_time))
 
         if self.args.terminal:
@@ -682,6 +661,14 @@ class DXSpotter:
                 print(f"telnet spot dropped: out of band ({freq_hz} Hz)")
             return  # frequency outside recognized ham bands
 
+        # Apply band filter when a specific band is selected
+        if self.args.band is not None and band != self.args.band:
+            if self.args.terminal:
+                print(f"telnet spot dropped: out of selected band ({band})")
+            return
+        # Count every report on the band, including those dropped below
+        total: int = self._count_report(band, f"telnet{index}")
+
         # Optionally hide telnet-derived spots from outside the US or Canada
         # (Settings → DX Cluster → "Only show spots from US/Canada spotters").
         spotter = raw["rc"]
@@ -692,12 +679,6 @@ class DXSpotter:
         ):
             if self.args.terminal:
                 print(f"telnet spot dropped: spotter {spotter} outside US/Canada")
-            return
-
-        # Apply band filter when a specific band is selected
-        if self.args.band is not None and band != self.args.band:
-            if self.args.terminal:
-                print(f"telnet spot dropped: out of selected band ({band})")
             return
 
         # Look up spotter lat/lon from FCC DB and compute distance from operator.
@@ -723,23 +704,6 @@ class DXSpotter:
         unix_time = raw["unix_time"]
         timestamp = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(unix_time))
 
-        if index == 1:
-            self.telnet1_counter += 1
-        elif index == 2:
-            self.telnet2_counter += 1
-        elif index == 3:
-            self.telnet3_counter += 1
-        else:
-            self.telnet4_counter += 1
-        total = (
-            self.psk_counter
-            + self.wsjt_counter
-            + self.telnet1_counter
-            + self.telnet2_counter
-            + self.telnet3_counter
-            + self.telnet4_counter
-        )
-
         if self.args.terminal:
             print(
                 f"{total:06d} | TLN{index} | {timestamp} | {call:10} | "
@@ -750,7 +714,9 @@ class DXSpotter:
 
         cluster_snr = snr_value(raw["rp"])  # NaN: the spot carries no SNR
         if not math.isnan(cluster_snr):
-            self._emit_snr_report(call, band, int(cluster_snr), unix_time, "cluster")
+            self._emit_snr_report(
+                call, band, int(cluster_snr), unix_time, "cluster", mode
+            )
 
         if self.window is not None:
             self.window.new_spot.emit(
@@ -932,22 +898,6 @@ class DXSpotter:
         if box.clickedButton() is send_btn:
             self._send_to_wsjt(spot_data)
 
-    def _on_spots_expired(
-        self,
-        psk_removed: int,
-        wsjt_removed: int,
-        telnet1_removed: int,
-        telnet2_removed: int,
-        telnet3_removed: int,
-        telnet4_removed: int,
-    ) -> None:
-        self.psk_counter = max(0, self.psk_counter - psk_removed)
-        self.wsjt_counter = max(0, self.wsjt_counter - wsjt_removed)
-        self.telnet1_counter = max(0, self.telnet1_counter - telnet1_removed)
-        self.telnet2_counter = max(0, self.telnet2_counter - telnet2_removed)
-        self.telnet3_counter = max(0, self.telnet3_counter - telnet3_removed)
-        self.telnet4_counter = max(0, self.telnet4_counter - telnet4_removed)
-
     def _update_pskr_status(self) -> None:
         if self.window is None:
             return
@@ -1065,12 +1015,15 @@ class DXSpotter:
         self._grayline_view = GraylineView(
             self.my_grid,
             log_loader=lambda: read_qso_records(self._config),
-            spots_provider=self.window.visible_spots,
+            spots_provider=self.window.table_spots,
+            spot_hidden=self.window.spot_is_hidden,
             mode=self._config.grayline_mode,
             snr_history_provider=self.window.snr_history,
+            snr_plot_background=self._config.snr_plot_background,
             callinfo=self.cinfo,
         )
         self._grayline_view.set_max_range(self.args.range)
+        self.window.spot_filter_changed.connect(self._grayline_view.refresh_spots)
         self.window.set_grayline_view(self._grayline_view)
 
     def _on_call_busy(self, call: str) -> None:
@@ -1083,17 +1036,48 @@ class DXSpotter:
         if self.window is not None:
             self.window.call_active.emit(call)
 
-    def _on_wsjt_decode(self, call: str, band: str, snr: int, unix_time: float) -> None:
+    def _on_wsjt_decode(
+        self, call: str, band: str, snr: int, unix_time: float, mode: str
+    ) -> None:
         # Called from the WSJT-X listener thread for every decode of a station;
-        # forwards it to the SNR history and the spot table's SNR column.
-        self._emit_snr_report(call, band, snr, unix_time, "wsjt")
+        # counts it for the Reports panel and forwards it to the SNR history
+        # and the spot table's SNR column.
+        self._count_report(band, "wsjt")
+        self._emit_snr_report(call, band, snr, unix_time, "wsjt", mode)
+
+    def _count_report(self, band: str, source: str) -> int:
+        # Add one report to the band's tally for the Reports panel; return the
+        # running total of all reports (numbers the spots).  Called from the
+        # listener threads (GIL-safe enough for display counters).
+        counts: dict[str, int] = self._report_counts.setdefault(band, {})
+        counts[source] = counts.get(source, 0) + 1
+        self._report_total += 1
+        return self._report_total
+
+    def _band_report_counts(self) -> dict[str, int]:
+        # Reports received on the selected band by source; all bands summed
+        # when no band is selected.
+        assert self.args is not None
+        if self.args.band is not None:
+            return dict(self._report_counts.get(self.args.band, {}))
+        totals: dict[str, int] = {}
+        for counts in list(self._report_counts.values()):
+            for source, count in list(counts.items()):
+                totals[source] = totals.get(source, 0) + count
+        return totals
 
     def _emit_snr_report(
-        self, call: str, band: str, snr: int, unix_time: float, source: str
+        self,
+        call: str,
+        band: str,
+        snr: int,
+        unix_time: float,
+        source: str,
+        mode: str,
     ) -> None:
         # Forward one SNR report to the main-thread SNR history (thread-safe signal).
         if self.window is not None:
-            self.window.snr_report.emit(call, band, snr, float(unix_time), source)
+            self.window.snr_report.emit(call, band, snr, float(unix_time), source, mode)
 
     def _activate_rig_spot(self, spot_data: dict) -> None:
         # QSY the rig to a CW/SSB spot via the active rig-control backend.
@@ -1426,10 +1410,18 @@ class DXSpotter:
         self.window.settings_requested.connect(self._open_settings)
         self.window.reload_log_requested.connect(self._reload_log)
         self.window.telnet_info_requested.connect(self._show_telnet_info)
-        self.window._spot_table.spots_expired.connect(self._on_spots_expired)
         self.window.restyle_spots(self.adif_log, self._criterion)
+        self.window.set_snr_plot_background(cfg.snr_plot_background)
         self.window.set_max_spot_age(cfg.max_spot_age)
         self._push_data_filter()
+        # Spots, SNR reports and report tallies saved at the last quit
+        saved: dict = load_spot_data()
+        self.window.restore_spot_data(saved)
+        self._report_counts = {
+            band: dict(counts)
+            for band, counts in saved.get("report_counts", {}).items()
+        }
+        self._report_total = sum(sum(c.values()) for c in self._report_counts.values())
         self.window.set_log_info(self._log_info_text(cfg, self.adif_log))
         self.window.set_station_info(self.args.call or "", self.my_grid)
         self.window.update_paper_only_list(self._build_paper_only_list(self.adif_log))
@@ -1448,13 +1440,14 @@ class DXSpotter:
 
         def _tick():
             assert self.window is not None
+            counts: dict[str, int] = self._band_report_counts()
             self.window.update_counts(
-                self.psk_counter,
-                self.wsjt_counter,
-                self.telnet1_counter,
-                self.telnet2_counter,
-                self.telnet3_counter,
-                self.telnet4_counter,
+                counts.get("psk", 0),
+                counts.get("wsjt", 0),
+                counts.get("telnet1", 0),
+                counts.get("telnet2", 0),
+                counts.get("telnet3", 0),
+                counts.get("telnet4", 0),
             )
             self._update_wsjt_status()
             self._update_pskr_status()
@@ -1549,6 +1542,10 @@ class DXSpotter:
 
         def _save_and_cleanup():
             self._save_config()
+            if self.window is not None:
+                save_spot_data(
+                    {**self.window.spot_data(), "report_counts": self._report_counts}
+                )
             self._rig_poll_stop_event.set()
             if self._mqtt_listener is not None:
                 self._mqtt_listener.stop()
@@ -1732,6 +1729,7 @@ class DXSpotter:
             pskr_reshow_secs=cfg.pskr_reshow_secs,
             pskr_no_spot_mins=cfg.pskr_no_spot_mins,
             cty_path=str(cty_cache.cty_plist_path()),
+            snr_plot_background=cfg.snr_plot_background,
             parent=self.window,
         )
         dlg.fcc_update_requested.connect(self._start_fcc_update)
@@ -1749,6 +1747,10 @@ class DXSpotter:
         self.window.set_station_info(self.args.call or "", self.my_grid)
         if self._grayline_view is not None:
             self._grayline_view.set_center_grid(self.my_grid)
+        cfg.snr_plot_background = dlg.snr_plot_background
+        self.window.set_snr_plot_background(cfg.snr_plot_background)
+        if self._grayline_view is not None:
+            self._grayline_view.set_snr_plot_background(cfg.snr_plot_background)
         cfg.rx_grid_prefixes = dlg.rx_grid_prefixes
         cfg.wsjt_reshow_secs = dlg.wsjt_reshow_secs
         cfg.wsjt_no_spot_mins = dlg.wsjt_no_spot_mins

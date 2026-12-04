@@ -1,18 +1,20 @@
 """Recent SNR reports per station, and a popup plot of them.
 
 :class:`SnrHistory` keeps the SNR reports of the last
-:data:`SNR_HISTORY_MINUTES` minutes, by callsign and source: every WSJT-X
+:data:`SNR_HISTORY_MINUTES` minutes, by callsign and band: every WSJT-X
 decode, and the PSK Reporter and DX cluster reports that pass the app's
 filters, including those the reshow gates keep out of the spot table.
 :class:`SnrHistoryPopup` plots those reports over a parent widget (the
-grayline map), one color per station and one symbol per source
-(:data:`SOURCE_STYLES`), against minutes relative to the time the plot was
-made (0 at the right, history negative).  The local WSJT-X reports are the
-most salient: for a station with WSJT-X reports, they are drawn on top and
-its PSK Reporter and cluster symbols are partly transparent
-(:data:`SECONDARY_ALPHA`).  It zooms and pans like any
-pyqtgraph plot, and hides when the mouse leaves it or on a command-click on
-it.
+grayline map), one color per station, against minutes relative to the time
+the plot was made (0 at the right, history negative).  WSJT-X reports are
+circles joined by a line; PSK Reporter and cluster reports are symbols by
+mode (:data:`MODE_SYMBOLS`).  The local WSJT-X reports are the most salient:
+for a station with WSJT-X reports, they are drawn on top and its PSK
+Reporter and cluster symbols are partly transparent
+(:data:`SECONDARY_ALPHA`).  The SNR axis starts at :data:`SNR_RANGE_DB`, and
+the background color is set with :meth:`SnrHistoryPopup.set_background`.
+The plot zooms and pans like any pyqtgraph plot, and hides when the mouse
+leaves it or on a command-click on it.
 """
 
 from __future__ import annotations
@@ -44,13 +46,28 @@ MAX_MINOR_TICKS: int = 90
 # Fraction of the span beyond each end of the time axis: room for half an end
 # label, which pyqtgraph hides if it would extend past the axis.
 TIME_AXIS_PADDING: float = 0.05
-# Report source -> (legend label, symbol, joined by a line).  Only WSJT-X
-# reports share one receiver (this station), so only they are joined.
-SOURCE_STYLES: dict[str, tuple[str, str, bool]] = {
-    "wsjt": ("WSJT-X", "o", True),
-    "psk": ("PSKR", "s", False),
-    "cluster": ("Cluster", "t", False),
+# SNR axis range (dB) when the popup is shown; zoom and pan can change it.
+SNR_RANGE_DB: tuple[float, float] = (-25.0, 10.0)
+# Report source -> legend label, in drawing order
+SOURCE_LABELS: dict[str, str] = {"wsjt": "WSJT-X", "psk": "PSKR", "cluster": "Cluster"}
+# WSJT-X reports share one receiver (this station), so only they are joined
+# by a line; they are drawn as circles whatever the mode.
+WSJT_SYMBOL: str = "o"
+# PSK Reporter and cluster report symbols by mode; other modes use
+# OTHER_MODE_SYMBOL.
+MODE_SYMBOLS: dict[str, str] = {
+    "CW": "t",
+    "FT8": "s",
+    "FT4": "s",
+    "FT2": "s",
+    "SSB": "star",
 }
+OTHER_MODE_SYMBOL: str = "d"
+SYMBOL_SIZE_PX: int = 7
+SYMBOL_SIZES_PX: dict[str, int] = {"star": 10}  # symbols that look small at 7 px
+DEFAULT_BACKGROUND: str = "black"
+# Vertical spacing between legend rows (px); negative tightens the rows.
+LEGEND_ROW_SPACING_PX: int = -8
 # Opacity of a station's PSK Reporter and cluster symbols when it also has
 # WSJT-X reports, so the local WSJT-X reports stand out (drawn on top).
 SECONDARY_ALPHA: float = 0.63
@@ -97,7 +114,7 @@ class _MinutesAxis(pg.AxisItem):
 
 
 class SnrHistory:
-    """Recent SNR reports by callsign, tagged with their source.
+    """Recent SNR reports by callsign and band, tagged with their source and mode.
 
     Parameters
     ----------
@@ -107,64 +124,100 @@ class SnrHistory:
 
     def __init__(self, max_age_secs: float = SNR_HISTORY_MINUTES * 60.0) -> None:
         self._max_age_secs: float = max_age_secs
-        self._reports: dict[str, deque[tuple[float, int, str]]] = {}
+        # (call, band) -> (unix_time, snr, source, mode) reports, oldest first
+        self._reports: dict[tuple[str, str], deque[tuple[float, int, str, str]]] = {}
         self._last_prune: float = 0.0
 
-    def add(self, call: str, unix_time: float, snr: int, source: str) -> None:
+    def add(
+        self, call: str, band: str, unix_time: float, snr: int, source: str, mode: str
+    ) -> None:
         """Record one SNR report.
 
         Parameters
         ----------
         call : str
             Callsign of the station heard.
+        band : str
+            Band of the report (e.g. ``'40m'``).
         unix_time : float
             Time of the report (Unix seconds).
         snr : int
             Signal-to-noise ratio in dB.
         source : str
-            Report source, a key of :data:`SOURCE_STYLES`.
+            Report source, a key of :data:`SOURCE_LABELS`.
+        mode : str
+            Mode of the report (e.g. ``'FT8'``, ``'CW'``; may be empty).
         """
-        self._reports.setdefault(call, deque()).append((unix_time, snr, source))
+        self._reports.setdefault((call, band), deque()).append(
+            (unix_time, snr, source, mode)
+        )
         now: float = time.time()
         if now - self._last_prune >= PRUNE_INTERVAL_SECS:
             self._prune(now)
 
-    def reports(self, call: str) -> list[tuple[float, int, str]]:
-        """Return the recent reports for a callsign, oldest first.
+    def reports(
+        self, call: str, band: str | None = None
+    ) -> list[tuple[float, int, str, str]]:
+        """Return the recent reports for a callsign on a band, oldest first.
 
         Parameters
         ----------
         call : str
             Callsign to look up.
+        band : str or None, optional
+            Band of the reports; ``None`` returns the reports of every band.
 
         Returns
         -------
-        list of tuple[float, int, str]
-            ``(unix_time, snr, source)`` reports within the history period,
-            in arrival order; empty if the station has not been heard in
-            that time.
+        list of tuple[float, int, str, str]
+            ``(unix_time, snr, source, mode)`` reports within the history
+            period, by time; empty if the station has not been heard on the
+            band in that time.
         """
         cutoff: float = time.time() - self._max_age_secs
-        return [report for report in self._reports.get(call, ()) if report[0] >= cutoff]
+        return sorted(
+            report
+            for (report_call, report_band), band_reports in self._reports.items()
+            if report_call == call and (band is None or report_band == band)
+            for report in band_reports
+            if report[0] >= cutoff
+        )
+
+    def all_reports(self) -> list[tuple[str, str, float, int, str, str]]:
+        """Return every recent report, for saving.
+
+        Returns
+        -------
+        list of tuple[str, str, float, int, str, str]
+            ``(call, band, unix_time, snr, source, mode)`` reports within the
+            history period; pass each to :meth:`add` to restore it.
+        """
+        cutoff: float = time.time() - self._max_age_secs
+        return [
+            (call, band, *report)
+            for (call, band), band_reports in self._reports.items()
+            for report in band_reports
+            if report[0] >= cutoff
+        ]
 
     def clear(self) -> None:
         """Forget all reports."""
         self._reports.clear()
 
     def _prune(self, now: float) -> None:
-        # Drop expired reports, and calls left with none.
+        # Drop expired reports, and (call, band) entries left with none.
         self._last_prune = now
         cutoff: float = now - self._max_age_secs
-        for call in list(self._reports):
-            reports: deque[tuple[float, int, str]] = self._reports[call]
+        for key in list(self._reports):
+            reports: deque[tuple[float, int, str, str]] = self._reports[key]
             while reports and reports[0][0] < cutoff:
                 reports.popleft()
             if not reports:
-                del self._reports[call]
+                del self._reports[key]
 
 
 class SnrHistoryPopup(QFrame):
-    """Popup plot of recent SNR reports: one color per station, one symbol per source.
+    """Popup plot of recent SNR reports: one color per station, symbols by source and mode.
 
     The popup is placed over its parent widget with the click point just
     inside its top-left corner, so the mouse starts inside it.  It hides when
@@ -177,26 +230,23 @@ class SnrHistoryPopup(QFrame):
     ----------
     parent : QWidget
         Widget the popup is drawn over (e.g. the map's viewport).
+    background : str, optional
+        Plot background color (a Qt color name or ``'#rrggbb'``); see
+        :meth:`set_background`.
     """
 
-    def __init__(self, parent: QWidget) -> None:
+    def __init__(self, parent: QWidget, background: str = DEFAULT_BACKGROUND) -> None:
         super().__init__(parent)
         self._area_widget: QWidget = parent
         self.setFrameShape(QFrame.Shape.Box)
-        self.setStyleSheet("SnrHistoryPopup { background: white; }")
-        self.plot: pg.PlotWidget = pg.PlotWidget(
-            background="w", axisItems={"bottom": _MinutesAxis()}
-        )
-        self.plot.setLabel("left", "SNR (dB)")
+        self.plot: pg.PlotWidget = pg.PlotWidget(axisItems={"bottom": _MinutesAxis()})
         self.plot.showGrid(x=True, y=True, alpha=0.2)
         self.plot.setMenuEnabled(False)
         self._legend: pg.LegendItem = self.plot.addLegend(
-            offset=(-10, 10),
-            labelTextColor="k",
-            labelTextSize="8pt",
-            brush=(255, 255, 255, 170),
-            pen="k",
+            offset=(-10, 10), labelTextSize="8pt", verSpacing=LEGEND_ROW_SPACING_PX
         )
+        self._foreground: QColor = QColor("white")
+        self.set_background(background)
         self.plot.scene().sigMouseClicked.connect(self._on_clicked)
         layout: QVBoxLayout = QVBoxLayout(self)
         layout.setContentsMargins(2, 2, 2, 2)
@@ -204,20 +254,51 @@ class SnrHistoryPopup(QFrame):
         self.resize(*POPUP_SIZE_PX)
         self.hide()
 
+    def set_background(self, color: str) -> None:
+        """Set the plot background color.
+
+        Text, axes, the legend frame and symbol outlines are drawn in white
+        on a dark background and in black on a light one.
+
+        Parameters
+        ----------
+        color : str
+            A Qt color name or ``'#rrggbb'``; an invalid color falls back to
+            :data:`DEFAULT_BACKGROUND`.
+        """
+        background: QColor = QColor(color)
+        if not background.isValid():
+            background = QColor(DEFAULT_BACKGROUND)
+        self._foreground = QColor("white" if background.lightnessF() < 0.5 else "black")
+        self.setStyleSheet(f"SnrHistoryPopup {{ background: {background.name()}; }}")
+        self.plot.setBackground(background)
+        for name in ("left", "bottom"):
+            axis: pg.AxisItem = self.plot.getAxis(name)
+            axis.setPen(self._foreground)
+            axis.setTextPen(self._foreground)
+        self.plot.setLabel("left", "SNR (dB)", color=self._foreground.name())
+        legend_fill: QColor = QColor(background)
+        legend_fill.setAlpha(170)
+        self._legend.setBrush(legend_fill)
+        self._legend.setPen(self._foreground)
+        self._legend.setLabelTextColor(self._foreground)
+
     def show_reports(
-        self, reports: dict[str, list[tuple[float, int, str]]], at: QPoint
+        self, reports: dict[str, list[tuple[float, int, str, str]]], at: QPoint
     ) -> None:
         """Plot the reports of each station and show the popup at a point.
 
         Parameters
         ----------
-        reports : dict[str, list[tuple[float, int, str]]]
-            ``(unix_time, snr, source)`` reports by callsign.  Each station
-            is drawn in its own color, each source with its own symbol, and
-            each (station, source) series is named in the legend.  Times are
-            shown in minutes relative to now.  For a station with WSJT-X
-            reports, those are drawn on top and its other reports with
-            :data:`SECONDARY_ALPHA` opacity.
+        reports : dict[str, list[tuple[float, int, str, str]]]
+            ``(unix_time, snr, source, mode)`` reports by callsign.  Each
+            station is drawn in its own color: its WSJT-X reports as circles
+            joined by a line, its PSK Reporter and cluster reports as symbols
+            by mode (:data:`MODE_SYMBOLS`).  Each (station, source) series,
+            and for PSK Reporter and cluster each mode, is named in the
+            legend.  Times are shown in minutes relative to now.  For a
+            station with WSJT-X reports, those are drawn on top and its
+            other reports with :data:`SECONDARY_ALPHA` opacity.
         at : QPoint
             Click point in the parent's coordinates.
         """
@@ -227,50 +308,81 @@ class SnrHistoryPopup(QFrame):
         self.plot.setLabel(
             "bottom",
             f"Minutes relative to {time.strftime('%H:%M:%S', time.gmtime(now))} UTC",
+            color=self._foreground.name(),
         )
-        heard: dict[str, list[tuple[float, int, str]]] = {
+        heard: dict[str, list[tuple[float, int, str, str]]] = {
             call: call_reports for call, call_reports in reports.items() if call_reports
         }
+        # (call, color, source, mode, reports) per series: WSJT-X one per
+        # station, PSK Reporter and cluster one per station and mode
+        all_series: list[
+            tuple[str, str, str, str, list[tuple[float, int, str, str]]]
+        ] = []
         for index, (call, call_reports) in enumerate(heard.items()):
             color: str = SERIES_COLORS[index % len(SERIES_COLORS)]
-            has_wsjt: bool = any(report[2] == "wsjt" for report in call_reports)
-            for source, (label, symbol, joined) in SOURCE_STYLES.items():
-                series: list[tuple[float, int, str]] = sorted(
+            for source in SOURCE_LABELS:
+                source_reports: list[tuple[float, int, str, str]] = sorted(
                     report for report in call_reports if report[2] == source
                 )
-                if not series:
-                    continue
-                times: np.ndarray = np.array([report[0] for report in series])
-                # connect[i] joins point i to i + 1; break the line at long gaps.
-                connect: np.ndarray = np.append(
-                    np.diff(times) <= MAX_GAP_SECONDS, False
-                )
-                alpha: float = SECONDARY_ALPHA if has_wsjt and source != "wsjt" else 1.0
-                fill: QColor = pg.mkColor(color)
-                fill.setAlphaF(alpha)
-                outline: QColor = pg.mkColor("black")
-                outline.setAlphaF(alpha)
-                item: pg.PlotDataItem = self.plot.plot(
-                    (times - now) / 60.0,
-                    [report[1] for report in series],
-                    pen=pg.mkPen(color, width=2) if joined else None,
-                    connect=connect,
-                    symbol=symbol,
-                    symbolSize=7,
-                    symbolBrush=fill,
-                    symbolPen=pg.mkPen(outline, width=1),
-                    name=f"{call} {label}",
-                )
                 if source == "wsjt":
-                    item.setZValue(1)  # above the PSK Reporter and cluster symbols
-                earliest = min(earliest, float(times[0]))
-        self._legend.setColumnCount(1 if len(self._legend.items) <= LEGEND_ROWS else 2)
+                    if source_reports:
+                        all_series.append((call, color, source, "", source_reports))
+                    continue
+                for mode in sorted({report[3] for report in source_reports}):
+                    all_series.append(
+                        (
+                            call,
+                            color,
+                            source,
+                            mode,
+                            [report for report in source_reports if report[3] == mode],
+                        )
+                    )
+        # Set before the entries are added: changing it afterwards keeps the
+        # old rows' spacing.
+        self._legend.setColumnCount(1 if len(all_series) <= LEGEND_ROWS else 2)
+        with_wsjt: set[str] = {
+            series[0] for series in all_series if series[2] == "wsjt"
+        }
+        for call, color, source, mode, series in all_series:
+            wsjt: bool = source == "wsjt"
+            times: np.ndarray = np.array([report[0] for report in series])
+            # connect[i] joins point i to i + 1; break the line at long gaps.
+            connect: np.ndarray = np.append(np.diff(times) <= MAX_GAP_SECONDS, False)
+            alpha: float = SECONDARY_ALPHA if call in with_wsjt and not wsjt else 1.0
+            fill: QColor = pg.mkColor(color)
+            fill.setAlphaF(alpha)
+            outline: QColor = QColor(self._foreground)
+            outline.setAlphaF(alpha)
+            symbol: str = (
+                WSJT_SYMBOL
+                if wsjt
+                else MODE_SYMBOLS.get(mode.upper(), OTHER_MODE_SYMBOL)
+            )
+            item: pg.PlotDataItem = self.plot.plot(
+                (times - now) / 60.0,
+                [report[1] for report in series],
+                pen=pg.mkPen(color, width=2) if wsjt else None,
+                connect=connect,
+                symbol=symbol,
+                symbolSize=SYMBOL_SIZES_PX.get(symbol, SYMBOL_SIZE_PX),
+                symbolBrush=fill,
+                symbolPen=pg.mkPen(outline, width=1),
+                name=(
+                    f"{call} {SOURCE_LABELS[source]}"
+                    if wsjt
+                    else f"{call} {SOURCE_LABELS[source]} {mode or '?'}"
+                ),
+            )
+            if wsjt:
+                item.setZValue(1)  # above the PSK Reporter and cluster symbols
+            earliest = min(earliest, float(times[0]))
         unheard: list[str] = [call for call in reports if call not in heard]
         title: str = f"SNR reports, last {SNR_HISTORY_MINUTES} min"
         if unheard:
             title += f"; none for: {', '.join(unheard)}"
-        self.plot.setTitle(title, color="k", size="9pt")
-        self.plot.enableAutoRange(y=True)  # undo an earlier popup's zoom
+        self.plot.setTitle(title, color=self._foreground.name(), size="9pt")
+        self.plot.setYRange(*SNR_RANGE_DB, padding=0.0)  # also undoes an earlier zoom
         self.plot.setXRange(
             -_axis_start((now - earliest) / 60.0), 0.0, padding=TIME_AXIS_PADDING
         )

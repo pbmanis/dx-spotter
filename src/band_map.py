@@ -32,7 +32,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from spot_window import DataFilter, snr_text, snr_value
+from spot_window import DataFilter, select_display_spot, snr_text, snr_value
 
 if TYPE_CHECKING:
     from adif_log import ADIFLog
@@ -384,7 +384,9 @@ class BandMap(QWidget):
 
         layout.addWidget(self._plot)
 
-        self._spot_cache: dict[str, dict] = {}
+        # (call, band) -> source -> latest spot of that source; each key is
+        # drawn with the spot chosen by select_display_spot, as in the table
+        self._spot_cache: dict[tuple[str, str], dict[str, dict]] = {}
         self._pending: list[dict] = []
         self._plot_items: list = []  # pg items added per redraw cycle
         self._submode_items: list = []  # pg items added by _update_zones
@@ -562,27 +564,43 @@ class BandMap(QWidget):
         now = time.time()
         changed = bool(self._pending)
 
-        for spot in self._pending:
+        # Oldest first, so each source keeps its most recently heard spot
+        for spot in sorted(self._pending, key=lambda s: s.get("unix_time", 0.0)):
             if self._max_age_secs > 0 and now - spot.get("unix_time", now) > self._max_age_secs:
                 continue
-            # Accumulate WSJT-X message kinds per call (for the decode filter);
-            # copy so the dict shared with the spot table is not mutated.
-            prev = self._spot_cache.get(spot["call"], {})
-            kinds = set(prev.get("kinds", set()))
-            if spot.get("wsjt_kind"):
-                kinds.add(spot["wsjt_kind"])
-            self._spot_cache[spot["call"]] = {**spot, "kinds": kinds}
+            # Keep the spot as its source's latest for the call and band; a
+            # WSJT-X spot accumulates the message kinds seen for the call (for
+            # the decode filter), including a restored spot's own kinds.  Copy
+            # so the dict shared with the spot table is not mutated.
+            stored = self._spot_cache.setdefault((spot["call"], spot.get("b", "")), {})
+            src: str = spot.get("source", "psk")
+            prev: dict = stored.get(src, {})
+            if prev.get("unix_time", 0.0) > spot.get("unix_time", 0.0):
+                continue
+            kinds = set(spot.get("kinds", ()))
+            if src == "wsjt":
+                kinds |= prev.get("kinds", set())
+                if spot.get("wsjt_kind"):
+                    kinds.add(spot["wsjt_kind"])
+            stored[src] = {**spot, "kinds": kinds}
         self._pending.clear()
 
         if self._max_age_secs > 0:
-            old_len = len(self._spot_cache)
-            self._spot_cache = {
-                k: v
-                for k, v in self._spot_cache.items()
-                if now - v.get("unix_time", now) <= self._max_age_secs
-            }
-            if len(self._spot_cache) != old_len:
-                changed = True
+            # Drop each source's spot after the maximum age, and calls left
+            # with none.
+            for key in list(self._spot_cache):
+                stored = self._spot_cache[key]
+                live = {
+                    src: s
+                    for src, s in stored.items()
+                    if now - s.get("unix_time", now) <= self._max_age_secs
+                }
+                if len(live) != len(stored):
+                    changed = True
+                    if live:
+                        self._spot_cache[key] = live
+                    else:
+                        del self._spot_cache[key]
 
         if changed:
             self._redraw()
@@ -596,11 +614,7 @@ class BandMap(QWidget):
         if self._band is None:
             return
 
-        band_spots = [
-            s
-            for s in self._spot_cache.values()
-            if s.get("b") == self._band and s.get("abs_freq_hz", 0) > 0 and self._spot_is_visible(s)
-        ]
+        band_spots = self._shown_spots()
         if not band_spots:
             return
 
@@ -653,11 +667,11 @@ class BandMap(QWidget):
             self._plot_items.append(label)
 
     def _spot_is_visible(self, spot: dict) -> bool:
-        # Mirror SpotTable._row_is_hidden logic: return True when the spot
+        # Mirror SpotTable._info_is_hidden logic: return True when the spot
         # should be plotted under the current data and display filters.
         if self._data_filter.hides(
             spot.get("md", ""), spot.get("range", 0), spot.get("rc", ""),
-            spot.get("source", ""), spot.get("kinds", set()),
+            spot.get("source", ""), spot.get("kinds", set()), spot.get("b", ""),
         ):
             return False
         if self._display_filter == "all":
@@ -775,13 +789,22 @@ class BandMap(QWidget):
             lines.append(country)
         return "\n".join(lines)
 
+    def _shown_spots(self) -> list[dict]:
+        # The spot drawn for each call on the displayed band: the one chosen
+        # by select_display_spot, for calls with a spot passing the filters
+        # and a known frequency.
+        shown: list[dict] = []
+        for (_call, band), stored in self._spot_cache.items():
+            if band != self._band:
+                continue
+            spot, sources = select_display_spot(stored, self._spot_is_visible)
+            if sources and spot.get("abs_freq_hz", 0) > 0:
+                shown.append(spot)
+        return shown
+
     def _nearest_spot(self, freq_khz: float, tolerance_khz: float) -> dict | None:
-        # Return the cache entry closest to freq_khz within tolerance_khz, or None.
-        band_spots = [
-            s
-            for s in self._spot_cache.values()
-            if s.get("b") == self._band and s.get("abs_freq_hz", 0) > 0
-        ]
+        # Return the drawn spot closest to freq_khz within tolerance_khz, or None.
+        band_spots = self._shown_spots()
         if not band_spots:
             return None
         closest = min(

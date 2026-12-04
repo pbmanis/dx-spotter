@@ -169,9 +169,9 @@ SpotCallback = Callable[[str, str, int, int, str, str, float, str, float, int, s
 BusyCallback = Callable[[str], None]
 # Signature: () -> None  — called on first packet and on each incoming Heartbeat (type 0)
 HeartbeatCallback = Callable[[], None]
-# Signature: (dx_call, band, snr, unix_time) -> None  — called for every decode,
-# including those suppressed by the reshow gate
-DecodeCallback = Callable[[str, str, int, float], None]
+# Signature: (dx_call, band, snr, unix_time, mode) -> None  — called for every
+# decode, including those suppressed by the reshow gate
+DecodeCallback = Callable[[str, str, int, float, str], None]
 
 
 class WsjtxListener:
@@ -236,7 +236,7 @@ class WsjtxListener:
             Called (on the listener thread) for every decode of a spottable
             station once the band is known, including decodes suppressed by
             the rate-limiting gate, so the latest SNR can be shown.
-            Signature: ``(dx_call, band, snr, unix_time) → None``.
+            Signature: ``(dx_call, band, snr, unix_time, mode) → None``.
         mcast_addr : str, optional
             Multicast group address to join on the receive socket.  Defaults to
             ``'224.0.0.1'`` (standard WSJT-X multicast address).
@@ -741,7 +741,7 @@ class WsjtxListener:
                 unix_time = midnight + ms / 1000.0
                 # every decode reports its SNR, even when gated below
                 if self.on_decode is not None:
-                    self.on_decode(dx_call, band, snr, unix_time)
+                    self.on_decode(dx_call, band, snr, unix_time, mode)
                 # gate each message kind on each band separately
                 gate_key = f"{dx_call}|{kind}|{band}"
                 if now - self._call_times.get(gate_key, 0.0) < self._reshow_secs:

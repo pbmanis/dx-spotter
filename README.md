@@ -52,6 +52,13 @@ You can download cty plist from https://www.country-files.com/cty/cty.plist and 
 ./build_app.sh
 
 # History
+0.4.1.0 : 2026-12-04.
+
+* Allow SNR histroy plots from table as well as the map. 
+* Change logic so that stations spotted by different methods are handled consistently, and multiple methods are visible (W+P)
+* Save spots when quitting (max spot age still applies on restart).
+* Save spots across bands -e.g. spot history is maintained when changing bands, so that returning to a recent band the spots that are still visible and were there before are still displayed(again, max spot age applies).
+* Reduce diming for stations currently in qso in the spotting table.
 
 0.4.0.1 : 2026-12-02.
 

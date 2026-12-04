@@ -82,6 +82,9 @@ class AppConfig:
     grayline_mode : str
         "Show" mode of the World Map pane at the last quit: ``'Log'`` or
         ``'Spots'``.
+    snr_plot_background : str
+        Background color of the command-click SNR history plot: a Qt color
+        name or ``'#rrggbb'``.  Default ``'black'``.
     rx_grid_prefixes : list[str]
         Two-character Maidenhead grid prefixes used to restrict PSK Reporter
         spots to those reported by stations in the operator's region.  Only
@@ -223,6 +226,7 @@ class AppConfig:
     criterion: str = "mixed"
     display_filter: str = "all"
     grayline_mode: str = "Log"
+    snr_plot_background: str = "black"
     rx_grid_prefixes: list[str] = field(
         default_factory=lambda: ["FM", "FN", "FL", "EL", "EN", "EM"]
     )
@@ -350,6 +354,9 @@ def load_config() -> AppConfig:
     cfg.criterion = str(ui.get("criterion", cfg.criterion))
     cfg.display_filter = str(ui.get("display_filter", cfg.display_filter))
     cfg.grayline_mode = str(ui.get("grayline_mode", cfg.grayline_mode))
+    cfg.snr_plot_background = str(
+        ui.get("snr_plot_background", cfg.snr_plot_background)
+    )
 
     rig = data.get("rig", {})
     cfg.rig_control_enabled = bool(
@@ -453,6 +460,7 @@ wsjt_no_spot_mins  = {cfg.wsjt_no_spot_mins}
 criterion      = "{cfg.criterion}"
 display_filter = "{cfg.display_filter}"
 grayline_mode  = "{cfg.grayline_mode}"
+snr_plot_background = "{cfg.snr_plot_background}"
 
 [rig]
 rig_control_enabled    = {"true" if cfg.rig_control_enabled else "false"}

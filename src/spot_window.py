@@ -23,6 +23,7 @@ _MAINLAND_US_DXCC : int
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import math
 import os
@@ -34,7 +35,7 @@ from pyhamtools.locator import calculate_distance as qth_distance
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QMenu, QTableWidget, QTableWidgetItem, QAbstractItemView,
 )
-from PyQt6.QtCore import QTimer, Qt, pyqtSignal
+from PyQt6.QtCore import QPoint, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QFontDatabase, QIcon, QPixmap
 
 import fcc_db
@@ -74,6 +75,10 @@ _SRC_ABBR: dict[str, str] = {
     'psk': 'P', 'wsjt': 'W',
     'telnet1': 'T1', 'telnet2': 'T2', 'telnet3': 'T3', 'telnet4': 'T4',
 }
+# Brightness of a dimmed row (call in a QSO) relative to its normal colors
+_DIM_FACTOR: float = 0.75
+# Order of the sources in a combined Src label (e.g. "W+P+T1")
+_SOURCE_ORDER: tuple[str, ...] = ('wsjt', 'psk', 'telnet1', 'telnet2', 'telnet3', 'telnet4')
 
 # Columns visible in Laptop Mode.
 _LAPTOP_COLS: frozenset[str] = frozenset(
@@ -170,15 +175,20 @@ class DataFilter:
         WSJT-X spots only.
     show_skimmers : bool
         Show spots whose reporter callsign ends in ``-#``.
+    band : str or None
+        Band to show (e.g. ``'40m'``); ``None`` shows every band.  Spots of
+        other bands are kept, so they reappear when their band is selected
+        again.
     """
 
     modes: frozenset[str] | None = None
     max_range_km: int | None = None
     decode_filter: str = 'CQ'
     show_skimmers: bool = False
+    band: str | None = None
 
     def hides(self, mode: str, range_km: int, reporter: str, source: str,
-              kinds: set[str]) -> bool:
+              kinds: set[str], band: str) -> bool:
         """Return whether a spot with these properties should be hidden.
 
         Parameters
@@ -194,12 +204,16 @@ class DataFilter:
         kinds : set of str
             WSJT-X message kinds (``'cq'``, ``'me'``, ``'other'``) seen for
             this call.
+        band : str
+            Spot band (e.g. ``'40m'``).
 
         Returns
         -------
         bool
             ``True`` if any active filter hides the spot.
         """
+        if self.band is not None and band != self.band:
+            return True
         if self.modes is not None and mode not in self.modes:
             return True
         if self.max_range_km and range_km > self.max_range_km:
@@ -276,6 +290,48 @@ def _with_earlier_grid(spot: dict, grid: str) -> dict:
     except (ValueError, KeyError):
         return spot
     return {**spot, 'loc': grid, 'distance': distance}
+
+
+def _filter_info(spot: dict) -> dict:
+    # The data a spot is filtered on (SpotTable._info_is_hidden), also kept
+    # in a row's DX Call cell (UserRole) for the spot the row shows.
+    return {
+        'dxcc': spot.get('dxcc', -1), 'band': spot.get('b', ''),
+        'mode': spot.get('md', ''), 'range': spot.get('range', 0),
+        'reporter': spot.get('rc', ''), 'source': spot.get('source', ''),
+        'kinds': spot.get('kinds', set()),
+    }
+
+
+def select_display_spot(
+    spots: dict[str, dict], passes: Callable[[dict], bool],
+) -> tuple[dict, list[str]]:
+    """Choose the spot a row shows from a call's latest spot per source on a band.
+
+    Parameters
+    ----------
+    spots : dict[str, dict]
+        Latest spot of each source (``'wsjt'``, ``'psk'``, ``'telnet1'``,
+        ...) for one call on one band; not empty.
+    passes : callable
+        Returns whether the current filters show a spot.
+
+    Returns
+    -------
+    spot : dict
+        The newest spot that passes the filters; the newest spot overall if
+        none passes.
+    sources : list of str
+        The sources whose spots pass, WSJT-X first (see
+        :data:`_SOURCE_ORDER`); empty if none passes, so the row is hidden.
+    """
+    passing: list[dict] = [spot for spot in spots.values() if passes(spot)]
+    newest: dict = max(passing or spots.values(), key=lambda s: s.get('unix_time', 0.0))
+    sources: list[str] = sorted(
+        (spot.get('source', '') for spot in passing),
+        key=lambda src: _SOURCE_ORDER.index(src) if src in _SOURCE_ORDER else len(_SOURCE_ORDER),
+    )
+    return newest, sources
 
 
 def _fmt_date(d: str) -> str:
@@ -388,16 +444,18 @@ class SpotTable(QWidget):
     spot_activated : pyqtSignal(dict)
         Emitted when the user double-clicks a spot row.  The dict contains
         the spot-action fields stored in ``_SPOT_ROLE`` on the DX Call cell.
-    spots_expired : pyqtSignal(int, int, int, int, int, int)
-        Emitted after the age-expiry pass with ``(psk_removed, wsjt_removed,
-        telnet1_removed, telnet2_removed, telnet3_removed, telnet4_removed)``
-        counts so :class:`~dxspotter.DXSpotter` can decrement its counters.
+    filter_changed : pyqtSignal()
+        Emitted after the rows are re-filtered for a new display filter, data
+        filter or award criterion (see :meth:`spot_is_hidden`).
+    snr_history_requested : pyqtSignal(str, str, QPoint)
+        Emitted with ``(call, band, global_pos)`` on a right-click on a DX
+        Call or SNR cell, to plot the row's SNR history at that point.
     """
 
     spot_activated = pyqtSignal(dict)        # double-click on a row → DXSpotter
-    # (psk_removed, wsjt_removed, telnet1_removed, telnet2_removed,
-    #  telnet3_removed, telnet4_removed) on row expiry
-    spots_expired  = pyqtSignal(int, int, int, int, int, int)
+    filter_changed = pyqtSignal()            # rows re-filtered → grayline map
+    # right-click on DX Call / SNR → SNR history plot (call, band, global pos)
+    snr_history_requested = pyqtSignal(str, str, QPoint)
 
     _MODE_SORT: dict[str, int] = {"CW": 0, "SSB": 1, "FT4": 2, "FT8": 3, "FT2": 4}
 
@@ -453,6 +511,9 @@ class SpotTable(QWidget):
         age_timer.start(15_000)
 
         self._pending_spots: list[dict] = []
+        # (call, band) -> source -> latest spot of that source; one row per
+        # key shows the spot chosen by select_display_spot
+        self._spots: dict[tuple[str, str], dict[str, dict]] = {}
         batch_timer = QTimer(self)
         batch_timer.timeout.connect(self._flush_pending)
         batch_timer.start(1000)
@@ -486,6 +547,7 @@ class SpotTable(QWidget):
     def clear(self) -> None:
         """Remove all rows from the table and reset transient state."""
         self._pending_spots.clear()
+        self._spots.clear()
         self._dimmed_calls.clear()
         self._selected_call = ''
         self.table.setRowCount(0)
@@ -502,14 +564,22 @@ class SpotTable(QWidget):
             if item is None or item.text() != call:
                 continue
             self._set_row_font(row, bold=False)
-            for col in range(self.table.columnCount()):
-                cell = self.table.item(row, col)
-                if cell is None:
-                    continue
-                bg = cell.background().color()
-                fg = cell.foreground().color()
-                cell.setBackground(QColor(bg.red() // 2, bg.green() // 2, bg.blue() // 2))
-                cell.setForeground(QColor(fg.red() // 2, fg.green() // 2, fg.blue() // 2))
+            self._dim_row(row)
+
+    def _dim_row(self, row: int) -> None:
+        # Darken the row's background and text colors by _DIM_FACTOR (call in
+        # a QSO).
+        for col in range(self.table.columnCount()):
+            cell = self.table.item(row, col)
+            if cell is None:
+                continue
+            for color, setter in (
+                (cell.background().color(), cell.setBackground),
+                (cell.foreground().color(), cell.setForeground),
+            ):
+                setter(QColor(int(color.red() * _DIM_FACTOR),
+                              int(color.green() * _DIM_FACTOR),
+                              int(color.blue() * _DIM_FACTOR)))
 
     def undim_call(self, call: str) -> None:
         """Restore full award colors for a callsign that has returned to calling CQ."""
@@ -547,12 +617,13 @@ class SpotTable(QWidget):
                     cell.setForeground(fg)
 
     def update_snr(self, call: str, band: str, snr: int) -> None:
-        """Show the latest WSJT-X SNR report in this call's WSJT-X row.
+        """Record the latest WSJT-X SNR report of a call on a band.
 
-        Repeat WSJT-X decodes within the reshow interval do not replace the
-        row, so without this the row (and the grayline map, which reads the
-        row) would keep the SNR of the first decode.  Rows from other sources
-        or other bands are left unchanged.
+        Repeat WSJT-X decodes within the reshow interval are not added as
+        spots, so without this the call's WSJT-X spot (and its row's SNR,
+        and the grayline map, which reads the row) would keep the SNR of the
+        first decode.  Nothing changes if the call has no WSJT-X spot on the
+        band.
 
         Parameters
         ----------
@@ -563,39 +634,32 @@ class SpotTable(QWidget):
         snr : int
             Decoded signal-to-noise ratio in dB.
         """
-        for row in range(self.table.rowCount()):
-            call_item = self.table.item(row, CALL_COL)
-            if call_item is None or call_item.text() != call:
-                continue
-            spot = call_item.data(_SPOT_ROLE)
-            snr_item = self.table.item(row, SNR_COL)
-            if (snr_item is None or not isinstance(spot, dict)
-                    or spot.get('source') != 'wsjt' or spot.get('b') != band):
-                return
-            # Both items are held before either is changed: with sorting on,
-            # a new SNR value can move the row.
-            rp = f"{snr:+d}"
-            call_item.setData(_SPOT_ROLE, {**spot, 'rp': rp})
-            snr_item.setText(f"{rp} dB")
-            snr_item.setData(Qt.ItemDataRole.UserRole, float(snr))
+        key: tuple[str, str] = (call, band)
+        wsjt_spot: dict | None = self._spots.get(key, {}).get('wsjt')
+        if wsjt_spot is None:
             return
+        wsjt_spot['rp'] = f"{snr:+d}"  # the stored copy, not a shared dict
+        row: int = self._find_row(key)
+        if row >= 0:
+            self.table.setSortingEnabled(False)  # so the row does not move
+            self._refill_row(row, key)
+            self.table.setSortingEnabled(True)
 
-    def visible_spots(self) -> list[dict]:
-        """Return the spots in the rows currently shown (after all filters).
+    def table_spots(self) -> list[dict]:
+        """Return the spots in all rows, including those hidden by the filters.
 
         Returns
         -------
         list of dict
-            One dict per shown row, top to bottom: the spot-action fields
+            One dict per row, top to bottom: the spot-action fields
             (``call``, ``md``, ``b``, ``unix_time``, ``rp``, ``loc``,
             ``source``, ...) plus ``rc`` (reporter callsign), ``rl``
-            (reporter grid, empty if unknown) and ``color`` (the row's
-            background color as ``'#rrggbb'``, including dimming).
+            (reporter grid, empty if unknown), ``color`` (the row's
+            background color as ``'#rrggbb'``, including dimming) and
+            ``row_info`` (the row's filter data, for :meth:`spot_is_hidden`).
         """
         spots: list[dict] = []
         for row in range(self.table.rowCount()):
-            if self.table.isRowHidden(row):
-                continue
             call_item = self.table.item(row, CALL_COL)
             grid_item = self.table.item(row, RPTR_GRID_COL)
             if call_item is None:
@@ -609,8 +673,52 @@ class SpotTable(QWidget):
                 'rc': info.get('reporter', ''),
                 'rl': grid_item.text() if grid_item is not None else '',
                 'color': call_item.background().color().name(),
+                'row_info': info,
             })
         return spots
+
+    def saved_spots(self) -> list[dict]:
+        """Return the spots of all rows (every band) for saving.
+
+        Returns
+        -------
+        list of dict
+            The latest spot of each source for each call and band (as given
+            to :meth:`add_spot`, a WSJT-X spot with the message ``kinds``
+            seen for the call); pass them to :meth:`restore_spots` to rebuild
+            the rows.
+        """
+        return [spot for spots in self._spots.values() for spot in spots.values()]
+
+    def restore_spots(self, spots: list[dict]) -> None:
+        """Queue saved spots (see :meth:`saved_spots`) to rebuild their rows.
+
+        Spots older than the maximum spot age are dropped at the next
+        batch flush, as for new spots.
+
+        Parameters
+        ----------
+        spots : list of dict
+            Saved spot dicts.
+        """
+        self._pending_spots.extend(spots)
+
+    def spot_is_hidden(self, spot: dict) -> bool:
+        """Return whether the current filters would hide a spot's row.
+
+        Parameters
+        ----------
+        spot : dict
+            A spot from :meth:`table_spots` (its ``call`` and ``row_info``
+            are used), possibly from a row that has since been removed.
+
+        Returns
+        -------
+        bool
+            True if the display filter, data filter or award criterion
+            hides the row.
+        """
+        return self._info_is_hidden(spot['call'], spot.get('row_info', {}))
 
     def set_adif_log(self, adif_log: 'ADIFLog | None') -> None:
         """Replace the contact log used for award-status coloring.
@@ -697,19 +805,28 @@ class SpotTable(QWidget):
         self.table.resizeColumnsToContents()
 
     def _apply_display_filter(self) -> None:
+        # Re-choose each row's spot for the new filters (a hidden spot may
+        # now show, or the shown one be hidden), then notify the map.
+        self.table.setSortingEnabled(False)
+        self.table.setUpdatesEnabled(False)
         for row in range(self.table.rowCount()):
-            self.table.setRowHidden(row, self._row_is_hidden(row))
+            key: tuple[str, str] | None = self._row_key(row)
+            if key in self._spots:
+                self._refill_row(row, key)
+        self.table.setUpdatesEnabled(True)
+        self.table.setSortingEnabled(True)
+        self.filter_changed.emit()
 
-    def _row_is_hidden(self, row: int) -> bool:
-        call_item = self.table.item(row, CALL_COL)
-        if call_item is None:
-            return False
-        data = call_item.data(Qt.ItemDataRole.UserRole)
-        if not isinstance(data, dict):
-            return False
+    def _spot_passes(self, spot: dict) -> bool:
+        # Whether the current filters show a spot.
+        return not self._info_is_hidden(spot['call'], _filter_info(spot))
+
+    def _info_is_hidden(self, call: str, data: dict) -> bool:
+        # Filter test on a row's UserRole data dict (dxcc, band, mode, range,
+        # reporter, source, kinds) and its callsign.
         if self._data_filter.hides(
             data.get('mode', ''), data.get('range', 0), data.get('reporter', ''),
-            data.get('source', ''), data.get('kinds', set()),
+            data.get('source', ''), data.get('kinds', set()), data.get('band', ''),
         ):
             return True
         if self._display_filter == 'all':
@@ -726,7 +843,7 @@ class SpotTable(QWidget):
             if adif is None:
                 return False
             if self._criterion == 'was':
-                status = adif.was_status(adif.resolve_was_state(call_item.text(), dxcc), band)
+                status = adif.was_status(adif.resolve_was_state(call, dxcc), band)
             elif adif.mode_matches_criterion(mode, self._criterion):
                 status = adif.award_status(dxcc, band, self._criterion)
             else:
@@ -744,41 +861,91 @@ class SpotTable(QWidget):
         if self._max_age_secs > 0:
             spots = [s for s in spots
                      if now - s.get('unix_time', now) <= self._max_age_secs]
-        if not spots:
+        # Store oldest first, so each source keeps its most recently heard
+        # spot even when a batch arrives out of order.
+        keys: set[tuple[str, str]] = set()
+        for spot in sorted(spots, key=lambda s: s.get('unix_time', 0.0)):
+            key: tuple[str, str] | None = self._store_spot(spot)
+            if key is not None:
+                keys.add(key)
+        if not keys:
             return
-        # Keep the most-recently-heard report per call, not just the last one
-        # in arrival order — reports for the same call can land in this batch
-        # out of chronological order.
-        deduped: dict[str, dict] = {}
-        kinds: dict[str, set[str]] = {}
-        for spot in spots:
-            if spot.get('wsjt_kind'):
-                kinds.setdefault(spot['call'], set()).add(spot['wsjt_kind'])
-            existing = deduped.get(spot['call'])
-            if existing is None or spot.get('unix_time', 0) >= existing.get('unix_time', 0):
-                deduped[spot['call']] = spot
-        # Copy before adding kinds: the same dict is shared with the bandmap
-        deduped = {
-            call: {**spot, 'kinds': kinds.get(call, set())} for call, spot in deduped.items()
-        }
         self.table.setSortingEnabled(False)
         self.table.setUpdatesEnabled(False)
-        for spot in deduped.values():
-            self._insert_spot(spot)
+        for key in keys:
+            # Move the call's row on this band to the top (rows of the call
+            # on other bands are separate)
+            row: int = self._find_row(key)
+            if row >= 0:
+                self.table.removeRow(row)
+            self.table.insertRow(0)
+            self._refill_row(0, key)
         self.table.setUpdatesEnabled(True)
         self.table.setSortingEnabled(True)   # may reorder rows
         self.table.resizeColumnsToContents()
         self.table.scrollToTop()
 
-    def _insert_spot(self, spot: dict) -> None:
+    def _store_spot(self, spot: dict) -> tuple[str, str] | None:
+        # Keep the spot as its source's latest for the call and band; return
+        # the (call, band) key, or None if that source has a newer spot.  A
+        # message token such as RR73 reported as the DX grid is not a
+        # location; a WSJT-X or PSK Reporter spot without a grid (e.g.
+        # "... RR73") takes the grid the call reported earlier on the band.
+        # A WSJT-X spot accumulates the message kinds seen for the call.
+        key: tuple[str, str] = (spot['call'], spot.get('b', ''))
+        stored: dict[str, dict] = self._spots.setdefault(key, {})
+        src: str = spot.get('source', 'psk')
+        previous: dict | None = stored.get(src)
+        if previous is not None and previous.get('unix_time', 0.0) > spot.get('unix_time', 0.0):
+            return None
+        if spot['loc'].upper() in NOT_GRIDS:
+            spot = {**spot, 'loc': '', 'distance': 0}
+        if src in _GRID_LOOKBACK_SOURCES and not spot['loc']:
+            earlier: str = next((s['loc'] for s in stored.values() if s.get('loc')), '')
+            spot = _with_earlier_grid(spot, earlier[:6])
+        kinds: set[str] = set(spot.get('kinds', ()))
+        if src == 'wsjt':
+            if previous is not None:
+                kinds |= previous.get('kinds', set())
+            if spot.get('wsjt_kind'):
+                kinds.add(spot['wsjt_kind'])
+        stored[src] = {**spot, 'kinds': kinds}  # a copy: the dict is shared with the bandmap
+        return key
+
+    def _row_key(self, row: int) -> tuple[str, str] | None:
+        # (call, band) of a row, or None for an empty row.
+        call_item = self.table.item(row, CALL_COL)
+        info = call_item.data(Qt.ItemDataRole.UserRole) if call_item is not None else None
+        if not isinstance(info, dict):
+            return None
+        return call_item.text(), info.get('band', '')
+
+    def _find_row(self, key: tuple[str, str]) -> int:
+        # Row of a (call, band) key, or -1.
+        for row in range(self.table.rowCount()):
+            if self._row_key(row) == key:
+                return row
+        return -1
+
+    def _refill_row(self, row: int, key: tuple[str, str]) -> None:
+        # Show the key's chosen spot (select_display_spot) in a row, hidden
+        # when no spot passes the filters.  Sorting must be off.
+        spots: dict[str, dict] = self._spots[key]
+        spot, sources = select_display_spot(spots, self._spot_passes)
+        self._fill_row(row, spot, sources, spots.get('wsjt'))
+        self.table.setRowHidden(row, not sources)
+
+    def _fill_row(
+        self, row: int, spot: dict, sources: list[str], wsjt_spot: dict | None,
+    ) -> None:
+        # Fill a row's cells from a spot.  When the call's WSJT-X spot passes
+        # the filters along with other sources, Src lists them all (e.g.
+        # "W+P+T1") and SNR is the WSJT-X SNR; otherwise both are the
+        # spot's own.
         dxcc = spot.get('dxcc', -1)
         band = spot.get('b', '')
         mode = spot.get('md', '')
         call = spot['call']
-        # A message token such as RR73 reported as the DX grid (from any
-        # source) is not a location: show no grid and no distance
-        if spot['loc'].upper() in NOT_GRIDS:
-            spot = {**spot, 'loc': '', 'distance': 0}
 
         adif = self._adif_log
         criterion = self._criterion
@@ -805,25 +972,13 @@ class SpotTable(QWidget):
         bg = QColor(bg_hex)
         fg = QColor(fg_hex)
 
-        # Remove existing row for this call so it reappears at the top,
-        # carrying over the WSJT-X message kinds seen for it so far and, for a
-        # WSJT-X or PSK Reporter spot without a grid (e.g. "... RR73"), the
-        # grid the call reported earlier
-        kinds: set[str] = set(spot.get('kinds', set()))
-        for r in range(self.table.rowCount() - 1, -1, -1):
-            existing = self.table.item(r, CALL_COL)
-            if existing is not None and existing.text() == spot['call']:
-                old_data = existing.data(Qt.ItemDataRole.UserRole)
-                if isinstance(old_data, dict):
-                    kinds |= old_data.get('kinds', set())
-                if spot.get('source') in _GRID_LOOKBACK_SOURCES and not spot['loc']:
-                    spot = _with_earlier_grid(spot, self.table.item(r, DX_GRID_COL).text())
-                self.table.removeRow(r)
-
-        self.table.insertRow(0)
-        row = 0
-
         src = spot.get('source', 'psk')
+        with_wsjt: bool = 'wsjt' in sources and wsjt_spot is not None
+        if with_wsjt and len(sources) > 1:
+            src_text = '+'.join(_SRC_ABBR.get(s, s[:1].upper()) for s in sources)
+        else:
+            src_text = _SRC_ABBR.get(src, src[:1].upper() if src else '?')
+        rp = wsjt_spot['rp'] if with_wsjt else spot['rp']
         ts = spot['timestamp']
         range_km = spot.get('range', 0)
         if criterion == 'was':
@@ -840,7 +995,7 @@ class SpotTable(QWidget):
 
         values = [
             spot['call'],                                                    # DX Call
-            snr_text(spot['rp']),                                            # SNR
+            snr_text(rp),                                                    # SNR
             country_display,                                                 # Entity
             spot['loc'][:6],                                                 # DX Grid
             ts[-8:] if self._laptop_mode else ts,                           # Time
@@ -849,14 +1004,14 @@ class SpotTable(QWidget):
             str(spot['distance']),                                           # Dist
             spot['md'],                                                      # Mode
             spot['b'],                                                       # Band
-            _SRC_ABBR.get(src, src[:1].upper() if src else '?'),            # Src
+            src_text,                                                        # Src
             spot['rc'],                                                      # Reporter
             spot['rl'][:6],                                                  # Rptr Grid
             f"{range_km}",                                                   # Range
             qsl_text,                                                        # QSL
         ]
 
-        snr_val = snr_value(spot['rp'])
+        snr_val = snr_value(rp)
         if math.isnan(snr_val):
             snr_val = -math.inf  # no SNR: sorts below every report
 
@@ -877,10 +1032,7 @@ class SpotTable(QWidget):
             elif col == SNR_COL:
                 item.setData(Qt.ItemDataRole.UserRole, snr_val)
             elif col == CALL_COL:
-                item.setData(Qt.ItemDataRole.UserRole, {
-                    'dxcc': dxcc, 'band': band, 'mode': mode, 'range': range_km,
-                    'reporter': spot['rc'], 'source': src, 'kinds': kinds,
-                })
+                item.setData(Qt.ItemDataRole.UserRole, _filter_info(spot))
             elif col == TIME_COL:
                 item.setData(Qt.ItemDataRole.UserRole, ts)
             elif col == ENTITY_COL:
@@ -888,7 +1040,7 @@ class SpotTable(QWidget):
             self.table.setItem(row, col, item)
 
         # store spot-action dict on CALL_COL using _SPOT_ROLE (UserRole is
-        # already used for the dxcc/band/mode dict set in the loop above)
+        # already used for the filter data dict set in the loop above)
         counter_item = self.table.item(row, CALL_COL)
         if counter_item is not None:
             counter_item.setData(_SPOT_ROLE, {
@@ -905,11 +1057,11 @@ class SpotTable(QWidget):
                 'source':      src,
             })
 
-        # Re-apply bold if this call was selected before being re-inserted
-        if spot['call'] == self._selected_call:
+        # Re-apply bold if this call is selected, dimming if it is in a QSO
+        if call == self._selected_call:
             self._set_row_font(row, bold=True)
-
-        self.table.setRowHidden(row, self._row_is_hidden(row))
+        if call in self._dimmed_calls:
+            self._dim_row(row)
 
     # -- single-click: bold selection -----------------------------------------
 
@@ -938,8 +1090,7 @@ class SpotTable(QWidget):
             for r in range(self.table.rowCount()):
                 item = self.table.item(r, CALL_COL)
                 if item is not None and item.text() == self._selected_call:
-                    self._set_row_font(r, bold=False)
-                    break
+                    self._set_row_font(r, bold=False)  # every band's row
         self._selected_call = new_call
         self._set_row_font(row, bold=True)
 
@@ -1024,49 +1175,40 @@ class SpotTable(QWidget):
     # -- age update -----------------------------------------------------------
 
     def _update_ages(self) -> None:
+        # Update the Spot Age column, and drop each source's spot after the
+        # maximum spot age: a row whose spots have all expired is removed,
+        # and one that lost some re-chooses its spot from those left.
         now = time.time()
-        expired_rows: list[tuple[int, str]] = []  # (row, source)
+        changed: list[tuple[int, tuple[str, str]]] = []  # rows to update
         for row in range(self.table.rowCount()):
+            key: tuple[str, str] | None = self._row_key(row)
+            if key not in self._spots:
+                continue
+            spots: dict[str, dict] = self._spots[key]
+            if self._max_age_secs > 0 and any(
+                now - s.get('unix_time', now) > self._max_age_secs for s in spots.values()
+            ):
+                changed.append((row, key))
+                continue
             item = self.table.item(row, SPOT_AGE_COL)
-            if item is None:
-                continue
-            unix_time = item.data(Qt.ItemDataRole.UserRole)
-            if unix_time is None:
-                continue
-            age = now - unix_time
-            if self._max_age_secs > 0 and age > self._max_age_secs:
-                counter_item = self.table.item(row, CALL_COL)
-                source = 'psk'
-                if counter_item is not None:
-                    d = counter_item.data(_SPOT_ROLE)
-                    if isinstance(d, dict):
-                        source = d.get('source', 'psk')
-                expired_rows.append((row, source))
+            unix_time = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+            if unix_time is not None:
+                item.setText(_format_age(int(now - unix_time)))
+        if not changed:
+            return
+        self.table.setSortingEnabled(False)
+        for row, key in reversed(changed):  # bottom up: removals keep the rows above in place
+            live: dict[str, dict] = {
+                src: s for src, s in self._spots[key].items()
+                if now - s.get('unix_time', now) <= self._max_age_secs
+            }
+            if live:
+                self._spots[key] = live
+                self._refill_row(row, key)
             else:
-                item.setText(_format_age(int(age)))
-
-        psk_removed = wsjt_removed = telnet1_removed = telnet2_removed = 0
-        telnet3_removed = telnet4_removed = 0
-        for row, source in reversed(expired_rows):
-            self.table.removeRow(row)
-            if source == 'wsjt':
-                wsjt_removed += 1
-            elif source == 'telnet1':
-                telnet1_removed += 1
-            elif source == 'telnet2':
-                telnet2_removed += 1
-            elif source == 'telnet3':
-                telnet3_removed += 1
-            elif source == 'telnet4':
-                telnet4_removed += 1
-            else:
-                psk_removed += 1
-        if (psk_removed or wsjt_removed or telnet1_removed or telnet2_removed
-                or telnet3_removed or telnet4_removed):
-            self.spots_expired.emit(
-                psk_removed, wsjt_removed, telnet1_removed, telnet2_removed,
-                telnet3_removed, telnet4_removed,
-            )
+                del self._spots[key]
+                self.table.removeRow(row)
+        self.table.setSortingEnabled(True)
 
     # -- context menu ---------------------------------------------------------
 
@@ -1081,6 +1223,17 @@ class SpotTable(QWidget):
             return
 
         col = item.column()
+
+        # ── DX Call / SNR columns: SNR history plot of the row's call and band ─
+        if col in (CALL_COL, SNR_COL):
+            call_item = self.table.item(item.row(), CALL_COL)
+            info = call_item.data(Qt.ItemDataRole.UserRole) if call_item else None
+            if isinstance(info, dict):
+                self.snr_history_requested.emit(
+                    call_item.text(), info.get('band', ''),
+                    self.table.viewport().mapToGlobal(pos),
+                )
+            return
 
         # ── Reporter column: FCC licensee lookup ──────────────────────────────
         if col == REPORTER_COL:

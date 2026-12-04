@@ -16,7 +16,7 @@ background threads can safely call into the UI via the signal/slot mechanism.
 import argparse
 from datetime import UTC, datetime, timedelta
 
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QPoint, Qt, QTimer, pyqtBoundSignal, pyqtSignal
 from PyQt6.QtGui import QAction, QCursor, QFontDatabase, QKeySequence
 from PyQt6.QtWidgets import (
     QApplication,
@@ -45,7 +45,7 @@ from get_propagation import (
     sun_event_offset_text,
     sun_times,
 )
-from snr_history import SnrHistory
+from snr_history import SnrHistory, SnrHistoryPopup
 from spot_window import DataFilter, SpotTable, make_app_icon  # noqa: F401 (re-exported)
 from version import __version__
 
@@ -126,9 +126,9 @@ class MainWindow(QMainWindow):
         corresponding rows in the spot table.
     call_active : pyqtSignal(str)
         The previously busy callsign is calling CQ again; restores full colors.
-    snr_report : pyqtSignal(str, str, int, float, str)
-        One SNR report ``(call, band, snr, unix_time, source)`` with source
-        ``'wsjt'``, ``'psk'`` or ``'cluster'``, including reports kept out of
+    snr_report : pyqtSignal(str, str, int, float, str, str)
+        One SNR report ``(call, band, snr, unix_time, source, mode)`` with
+        source ``'wsjt'``, ``'psk'`` or ``'cluster'``, including reports kept out of
         the table by the reshow gates; recorded in the SNR history, and for
         WSJT-X shown as the latest SNR in the call's WSJT-X row.
     restart_requested : pyqtSignal()
@@ -149,7 +149,8 @@ class MainWindow(QMainWindow):
     new_spot = pyqtSignal(dict)  # MQTT/WSJT-X thread → table (thread-safe)
     call_busy = pyqtSignal(str)  # WSJT-X thread → dim call in table
     call_active = pyqtSignal(str)  # WSJT-X thread → undim call in table
-    snr_report = pyqtSignal(str, str, int, float, str)  # listener threads → SNR history
+    # listener threads → SNR history
+    snr_report = pyqtSignal(str, str, int, float, str, str)
     restart_requested = pyqtSignal()  # File → Restart → DXSpotter
     settings_changed = pyqtSignal(dict)  # any param change → DXSpotter
     criterion_changed = pyqtSignal(str)  # award criteria radio button → DXSpotter
@@ -357,8 +358,13 @@ class MainWindow(QMainWindow):
         self.call_busy.connect(self._spot_table.dim_call)
         self.call_active.connect(self._spot_table.undim_call)
         self._snr_history = SnrHistory()
+        self._spot_band: str | None = None  # band of the data filter; None = all
         self.snr_report.connect(self._on_snr_report)
         self._spot_table.spot_activated.connect(self.spot_activated)
+        # SNR history plot for a right-click on a DX Call or SNR cell; over the
+        # whole window, so a short spot table dock does not clip it
+        self._table_snr_popup = SnrHistoryPopup(self)
+        self._spot_table.snr_history_requested.connect(self._on_snr_history_requested)
         if initial_display_filter != "all":
             self._spot_table.set_display_filter(initial_display_filter)
 
@@ -591,22 +597,25 @@ class MainWindow(QMainWindow):
         telnet3_count: int = 0,
         telnet4_count: int = 0,
     ) -> None:
-        """Refresh the Reports panel spot counters.
+        """Refresh the Reports panel counters.
+
+        The counts are the reports received on the selected band, including
+        reports hidden by the filters or kept out of the table as repeats.
 
         Parameters
         ----------
         psk_count : int
-            Number of PSK Reporter spots currently in the table.
+            Number of PSK Reporter reports received.
         wsjt_count : int
-            Number of WSJT-X spots currently in the table.
+            Number of WSJT-X decodes received.
         telnet1_count : int, optional
-            Number of DX Cluster 1 spots currently in the table.
+            Number of DX Cluster 1 spots received.
         telnet2_count : int, optional
-            Number of DX Cluster 2 spots currently in the table.
+            Number of DX Cluster 2 spots received.
         telnet3_count : int, optional
-            Number of DX Cluster 3 spots currently in the table.
+            Number of DX Cluster 3 spots received.
         telnet4_count : int, optional
-            Number of DX Cluster 4 spots currently in the table.
+            Number of DX Cluster 4 spots received.
         """
         self._lbl_psk.setText(str(psk_count))
         self._lbl_wsjt.setText(str(wsjt_count))
@@ -625,21 +634,47 @@ class MainWindow(QMainWindow):
         self._lbl_total.setText(str(total))
 
     def clear_table(self) -> None:
-        """Clear the spot table, the bandmap and the SNR history."""
+        """Clear the spot table, the bandmap and the SNR history (every band)."""
         self._spot_table.clear()
         self._band_map.clear()
         self._snr_history.clear()
 
     def _on_snr_report(
-        self, call: str, band: str, snr: int, unix_time: float, source: str
+        self,
+        call: str,
+        band: str,
+        snr: int,
+        unix_time: float,
+        source: str,
+        mode: str,
     ) -> None:
         # Record the report; a WSJT-X decode also updates the call's table row.
-        self._snr_history.add(call, unix_time, snr, source)
+        self._snr_history.add(call, band, unix_time, snr, source, mode)
         if source == "wsjt":
             self._spot_table.update_snr(call, band, snr)
 
-    def snr_history(self, call: str) -> list[tuple[float, int, str]]:
-        """Return the recent SNR reports (WSJT-X, PSK Reporter, cluster) for a callsign.
+    def _on_snr_history_requested(
+        self, call: str, band: str, global_pos: QPoint
+    ) -> None:
+        # Plot the call's SNR reports on the row's band at the right-click point.
+        self._table_snr_popup.show_reports(
+            {call: self._snr_history.reports(call, band)},
+            self.mapFromGlobal(global_pos),
+        )
+
+    def set_snr_plot_background(self, color: str) -> None:
+        """Set the background color of the spot table's SNR history plot.
+
+        Parameters
+        ----------
+        color : str
+            A Qt color name or ``'#rrggbb'``; see
+            :meth:`~snr_history.SnrHistoryPopup.set_background`.
+        """
+        self._table_snr_popup.set_background(color)
+
+    def snr_history(self, call: str) -> list[tuple[float, int, str, str]]:
+        """Return a callsign's recent SNR reports (WSJT-X, PSK Reporter, cluster) on the selected band.
 
         Parameters
         ----------
@@ -648,11 +683,45 @@ class MainWindow(QMainWindow):
 
         Returns
         -------
-        list of tuple[float, int, str]
-            ``(unix_time, snr, source)`` reports; see
+        list of tuple[float, int, str, str]
+            ``(unix_time, snr, source, mode)`` reports on the data-filter
+            band (every band if none is selected); see
             :meth:`~snr_history.SnrHistory.reports`.
         """
-        return self._snr_history.reports(call)
+        return self._snr_history.reports(call, self._spot_band)
+
+    def spot_data(self) -> dict:
+        """Return the spots of every band and the SNR history, for saving.
+
+        Returns
+        -------
+        dict
+            ``{"spots": [...], "snr_reports": [...]}``: the spot dicts of
+            :meth:`~spot_window.SpotTable.saved_spots` and the report tuples
+            of :meth:`~snr_history.SnrHistory.all_reports`.
+        """
+        return {
+            "spots": self._spot_table.saved_spots(),
+            "snr_reports": self._snr_history.all_reports(),
+        }
+
+    def restore_spot_data(self, data: dict) -> None:
+        """Restore saved spots and SNR reports (see :meth:`spot_data`).
+
+        Spots past the maximum spot age, and SNR reports past the history
+        period, are dropped as usual.
+
+        Parameters
+        ----------
+        data : dict
+            Saved data; missing keys restore nothing.
+        """
+        spots: list[dict] = data.get("spots", [])
+        self._spot_table.restore_spots(spots)
+        for spot in spots:
+            self._band_map.add_spot(spot)
+        for call, band, unix_time, snr, source, mode in data.get("snr_reports", []):
+            self._snr_history.add(call, band, unix_time, snr, source, mode)
 
     def set_data_filter(self, data_filter: DataFilter) -> None:
         """Push the data filters (mode, range, decode, skimmer) to the table and bandmap.
@@ -660,8 +729,10 @@ class MainWindow(QMainWindow):
         Parameters
         ----------
         data_filter : DataFilter
-            Filter settings; spots are hidden or shown in place, never cleared.
+            Filter settings; spots are hidden or shown in place, never cleared
+            (including the spots of other bands than ``data_filter.band``).
         """
+        self._spot_band = data_filter.band
         self._spot_table.set_data_filter(data_filter)
         self._band_map.set_data_filter(data_filter)
 
@@ -753,15 +824,35 @@ class MainWindow(QMainWindow):
         self._grayline_dock.widgets.clear()
         self._grayline_dock.addWidget(view)
 
-    def visible_spots(self) -> list[dict]:
-        """Return the spots shown in the Spots table (after all filters).
+    def table_spots(self) -> list[dict]:
+        """Return the spots in all Spots-table rows, including filtered ones.
 
         Returns
         -------
         list of dict
-            See :meth:`~spot_window.SpotTable.visible_spots`.
+            See :meth:`~spot_window.SpotTable.table_spots`.
         """
-        return self._spot_table.visible_spots()
+        return self._spot_table.table_spots()
+
+    def spot_is_hidden(self, spot: dict) -> bool:
+        """Return whether the Spots-table filters would hide a spot.
+
+        Parameters
+        ----------
+        spot : dict
+            A spot from :meth:`table_spots`.
+
+        Returns
+        -------
+        bool
+            See :meth:`~spot_window.SpotTable.spot_is_hidden`.
+        """
+        return self._spot_table.spot_is_hidden(spot)
+
+    @property
+    def spot_filter_changed(self) -> pyqtBoundSignal:
+        """Signal emitted when the Spots-table rows are re-filtered."""
+        return self._spot_table.filter_changed
 
     def update_paper_only_list(self, entries: list[dict]) -> None:
         """Populate the Paper QSL-only dock table.

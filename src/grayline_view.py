@@ -8,17 +8,18 @@ the operator in one of two modes, chosen with the "Show" control:
   the "Range" control (:data:`DATE_RANGES`).  The whole log is analyzed once,
   in a background thread, the first time it is needed; changing the range
   only re-filters the result.
-* **Spots** — the spots currently shown in the Spots table (after all of its
-  filters), each drawn from the reporter (triangle) to the DX station
+* **Spots** — the spots of the Spots table that its filters show, each drawn from the reporter (triangle) to the DX station
   (circle) in the row's table color; the table's grays are drawn in
   :data:`SALIENT_GRAY_COLOR` so they stand out on the map.  The path (short
   or long) is chosen with :func:`find_grayline_qsos.classify_path` from the
   reporter's location at the spot time.  The table keeps one row per call,
   and a newer spot may replace a drawable one with one that cannot be drawn
   (e.g. a cluster spotter of unknown location), so each call's last drawable
-  spot is remembered and drawn instead while the call is in the table, and
-  for :data:`SPOT_PERSIST_MINUTES` after it was last heard once it has left
-  the table (expired or filtered out).
+  spot on each band is remembered (filtered rows and other bands included)
+  and drawn instead while the call is in the table, and for :data:`SPOT_PERSIST_MINUTES` after it was
+  last heard once it has left the table.  The table's filters are applied
+  when drawing, so the map follows them, and a filter change redraws it
+  (:meth:`GraylineView.refresh_spots`) without forgetting any spots.
 
 In both modes paths are thin unless the DX station is near its sunrise or
 sunset, then up to 3 times wider
@@ -95,7 +96,7 @@ from get_propagation import (
     maidenhead_to_latlon,
     path_points,
 )
-from snr_history import SnrHistoryPopup
+from snr_history import DEFAULT_BACKGROUND, SnrHistoryPopup
 from spot_window import snr_text
 from tools.fetch_naturalearth import (
     NATURAL_EARTH_FILES,
@@ -327,19 +328,27 @@ class GraylineView(QWidget):
         Returns every logged QSO (e.g. :func:`adif_log.read_qso_records` for
         the current config).  Called from a background thread.
     spots_provider : callable
-        Returns the spots shown in the Spots table
-        (:meth:`~main_window.MainWindow.visible_spots`).  Called from the Qt
+        Returns the spots of all Spots-table rows, filtered ones included
+        (:meth:`~main_window.MainWindow.table_spots`).  Called from the Qt
         main thread.
+    spot_hidden : callable
+        Returns whether the Spots-table filters hide a spot, including a
+        remembered one whose row is gone
+        (:meth:`~main_window.MainWindow.spot_is_hidden`); hidden spots are
+        not drawn.
     mode : str, optional
         Initial "Show" mode, one of :data:`MODES` (e.g. the mode saved at the
         last quit); an unknown value falls back to the first mode.
     snr_history_provider : callable or None, optional
-        Returns the recent ``(unix_time, snr, source)`` reports of a callsign
+        Returns the recent ``(unix_time, snr, source, mode)`` reports of a callsign
         (:meth:`~main_window.MainWindow.snr_history`), plotted on a
         command-click on a spot path; None disables the plot.
     callinfo : Callinfo or None, optional
         pyhamtools callsign lookup for DXCC entity positions of stations
         without a usable locator.
+    snr_plot_background : str, optional
+        Background color of the SNR history plot; see
+        :meth:`set_snr_plot_background`.
     parent : QWidget or None, optional
         Parent widget.
     """
@@ -352,15 +361,18 @@ class GraylineView(QWidget):
         center_grid: str,
         log_loader: Callable[[], list[QsoRecord]],
         spots_provider: Callable[[], list[dict]],
+        spot_hidden: Callable[[dict], bool],
         mode: str = MODES[0],
-        snr_history_provider: Callable[[str], list[tuple[float, int, str]]]
+        snr_history_provider: Callable[[str], list[tuple[float, int, str, str]]]
         | None = None,
         callinfo: Callinfo | None = None,
+        snr_plot_background: str = DEFAULT_BACKGROUND,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._log_loader = log_loader
         self._spots_provider = spots_provider
+        self._spot_hidden = spot_hidden
         self._snr_history_provider = snr_history_provider
         self._callinfo: Callinfo | None = callinfo
         # Whole-log analysis (None: not analyzed yet); the generation counts
@@ -372,10 +384,10 @@ class GraylineView(QWidget):
         self._log_drawn: bool = False  # map shows the log for the current range
         # New map center from set_center_grid, applied at the next refresh
         self._pending_center: tuple[float, float] | None = None
-        # Spots mode: call -> (last drawable spot, reporter location, DX
-        # location and its source, time the call was last heard)
+        # Spots mode: (call, band) -> (last drawable spot, reporter location,
+        # DX location and its source, time the call was last heard there)
         self._recent_spots: dict[
-            str,
+            tuple[str, str],
             tuple[dict, tuple[float, float], tuple[tuple[float, float], str], float],
         ] = {}
 
@@ -422,7 +434,7 @@ class GraylineView(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.world)
         self._snr_popup: SnrHistoryPopup = SnrHistoryPopup(
-            self.world.plot_widget.viewport()
+            self.world.plot_widget.viewport(), snr_plot_background
         )
 
         self._mode_box.currentTextChanged.connect(self._on_mode_changed)
@@ -440,6 +452,17 @@ class GraylineView(QWidget):
     def mode(self) -> str:
         """The current "Show" mode, one of :data:`MODES`."""
         return self._mode_box.currentText()
+
+    def set_snr_plot_background(self, color: str) -> None:
+        """Set the background color of the SNR history plot.
+
+        Parameters
+        ----------
+        color : str
+            A Qt color name or ``'#rrggbb'``; see
+            :meth:`~snr_history.SnrHistoryPopup.set_background`.
+        """
+        self._snr_popup.set_background(color)
 
     def set_callinfo(self, callinfo: Callinfo | None) -> None:
         """Replace the callsign lookup (e.g. after the CTY file is refreshed).
@@ -478,6 +501,14 @@ class GraylineView(QWidget):
             filter) hides the circle.
         """
         self.world.set_range_circle(range_km)
+
+    def refresh_spots(self) -> None:
+        """Redraw the Spots-mode map now (e.g. after a Spots-table filter change).
+
+        Does nothing in Log mode or while the pane is hidden.
+        """
+        if self._mode_box.currentText() == "Spots":
+            self._refresh()
 
     def clear_spots(self) -> None:
         """Forget the remembered spots (e.g. when the Spots table is cleared).
@@ -621,43 +652,51 @@ class GraylineView(QWidget):
         self._log_drawn = True
 
     def _update_recent_spots(self) -> None:
-        # Remember the last drawable spot of each call in the table, with the
-        # call's current row color and last-heard time; forget calls that
+        # Remember the last drawable spot of each call on each band in the
+        # table (hidden rows and other bands included), with the row's
+        # current color, filter data and last-heard time; forget entries that
         # left the table more than SPOT_PERSIST_MINUTES after last heard.
-        shown: dict[str, dict] = {
-            spot["call"]: spot
+        shown: dict[tuple[str, str], dict] = {
+            (spot["call"], spot.get("b", "")): spot
             for spot in self._spots_provider()
             if spot.get("unix_time")
         }
-        for call, spot in shown.items():
+        for key, spot in shown.items():
             reporter: tuple[float, float] | None = _reporter_location(spot)
             located: tuple[tuple[float, float], str] | None = worked_location(
-                call, spot.get("loc", ""), self._callinfo
+                spot["call"], spot.get("loc", ""), self._callinfo
             )
             if reporter is not None and located is not None:
-                self._recent_spots[call] = (spot, reporter, located, spot["unix_time"])
-            elif call in self._recent_spots:
-                drawn_spot, reporter, located, _ = self._recent_spots[call]
-                self._recent_spots[call] = (
-                    {**drawn_spot, "color": spot["color"]},
+                self._recent_spots[key] = (spot, reporter, located, spot["unix_time"])
+            elif key in self._recent_spots:
+                drawn_spot, reporter, located, _ = self._recent_spots[key]
+                self._recent_spots[key] = (
+                    {
+                        **drawn_spot,
+                        "color": spot["color"],
+                        "row_info": spot["row_info"],
+                    },
                     reporter,
                     located,
                     spot["unix_time"],
                 )
         cutoff: float = time.time() - SPOT_PERSIST_MINUTES * 60.0
         self._recent_spots = {
-            call: entry
-            for call, entry in self._recent_spots.items()
-            if call in shown or entry[3] >= cutoff
+            key: entry
+            for key, entry in self._recent_spots.items()
+            if key in shown or entry[3] >= cutoff
         }
 
     def _draw_spots(self) -> None:
-        # Draw the remembered spots from reporter to DX, colored as the table.
+        # Draw the remembered spots that the table filters show, from reporter
+        # to DX, colored as the table.
         self.world.clear_paths()
         self._update_recent_spots()
         drawn: int = 0
         near_sun: int = 0
         for spot, reporter, located, _ in self._recent_spots.values():
+            if self._spot_hidden(spot):
+                continue
             target: tuple[float, float] = located[0]
             approximate: bool = located[1] in APPROXIMATE_SOURCES  # no usable grid
             when: datetime.datetime = datetime.datetime.fromtimestamp(
