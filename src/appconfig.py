@@ -73,6 +73,15 @@ class AppConfig:
         decode-drought status indicator still works) but individual decodes
         are dropped rather than displayed.  Lets WSJT-X output be silenced
         independently of PSK Reporter and DX Cluster output.  Default ``True``.
+    wspr_show_decodes : bool
+        Whether WSPR spots (WSJT-X WSPRDecode packets, such as those from the
+        K2K3 Controller's WSPR panel) are added to the spot table and map.
+        Default ``True``.
+    wspr_show_heard : bool
+        Whether stations that heard this callsign's WSPR transmissions are added
+        to the spot table and map: reports forwarded by the K2K3 Controller, and
+        DX Spotter's own wspr.live polling (which needs ``-c``/``--call``).
+        Default ``True``.
     criterion : str
         The DXCC award criterion used to color the QSL column.  One of
         ``'5bd'``, ``'cw'``, ``'mixed'``, ``'digital'``, ``'ssb'``, ``'6m'``.
@@ -223,6 +232,8 @@ class AppConfig:
     wsjt_enabled: bool = True
     wsjt_port: int = 2237
     wsjt_show_decodes: bool = True
+    wspr_show_decodes: bool = True
+    wspr_show_heard: bool = True
     criterion: str = "mixed"
     display_filter: str = "all"
     grayline_mode: str = "Log"
@@ -344,6 +355,8 @@ def load_config() -> AppConfig:
     if cfg.wsjt_port == 2237 and legacy_udp_port not in (0, 2237):
         cfg.wsjt_port = legacy_udp_port
     cfg.wsjt_show_decodes = bool(filt.get("wsjt_show_decodes", cfg.wsjt_show_decodes))
+    cfg.wspr_show_decodes = bool(filt.get("wspr_show_decodes", cfg.wspr_show_decodes))
+    cfg.wspr_show_heard = bool(filt.get("wspr_show_heard", cfg.wspr_show_heard))
     raw_prefixes = filt.get("rx_grid_prefixes", None)
     if isinstance(raw_prefixes, list):
         cfg.rx_grid_prefixes = [str(p).upper() for p in raw_prefixes]
@@ -452,6 +465,8 @@ enable_skimmer_spots = {"true" if cfg.enable_skimmer_spots else "false"}
 wsjt_enabled       = {"true" if cfg.wsjt_enabled else "false"}
 wsjt_port          = {cfg.wsjt_port}
 wsjt_show_decodes = {"true" if cfg.wsjt_show_decodes else "false"}
+wspr_show_decodes = {"true" if cfg.wspr_show_decodes else "false"}
+wspr_show_heard = {"true" if cfg.wspr_show_heard else "false"}
 rx_grid_prefixes   = [{", ".join(f'"{p}"' for p in cfg.rx_grid_prefixes)}]
 wsjt_reshow_secs   = {cfg.wsjt_reshow_secs}
 wsjt_no_spot_mins  = {cfg.wsjt_no_spot_mins}

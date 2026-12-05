@@ -36,6 +36,7 @@ from spot_store import load_spot_data, save_spot_data
 from spot_window import DataFilter, snr_value
 from telnet_cluster import TelnetCluster
 from wsjtx_listener import WsjtxListener, freq_to_band
+from wspr_live import WsprLivePoller
 
 # Ham band frequency boundaries in kHz; used to map the rig-control VFO to band string.
 _BAND_RANGES: list[tuple[float, float, str]] = [
@@ -137,6 +138,13 @@ class DXSpotter:
         self._telnet3: TelnetCluster | None = None
         self._telnet4: TelnetCluster | None = None
         self._mqtt_listener: MqttListener | None = None
+        # Polls wspr.live for stations that heard this callsign's WSPR transmissions.
+        self._wspr_live: WsprLivePoller | None = None
+        # Spot ids of "who heard me" reports already shown; reports arrive from
+        # both the poller and the K2K3 Controller (on two threads), so each is
+        # shown once.
+        self._wspr_heard_ids: set[int] = set()
+        self._wspr_heard_lock = threading.Lock()
         self._psk_call_times: dict[str, float] = (
             {}
         )  # call -> last-shown epoch (reshow gate)
@@ -392,6 +400,8 @@ class DXSpotter:
                     on_decode=self._on_wsjt_decode,
                     mcast_addr=self._config.udp_address,
                     reshow_secs=self._config.wsjt_reshow_secs,
+                    on_wspr_spot=self._on_wspr_spot,
+                    on_wspr_heard=self._on_wspr_heard,
                 )
                 self.wsjt_listener.start()
             else:
@@ -632,6 +642,131 @@ class DXSpotter:
                 }
             )
 
+    def _on_wspr_spot(
+        self,
+        dx_call: str,
+        dx_grid: str,
+        snr: int,
+        band: str,
+        unix_time: float,
+        delta_t: float,
+        freq_hz: int,
+        dbm: int,
+    ) -> None:
+        # Called from the WsjtxListener background thread for a WSPR spot
+        # (WSPRDecode, type 10) that passes the reshow gate. As with WSJT-X
+        # decodes, no range filter applies: this station received the signal.
+        assert self.args is not None
+        if not self._config.wspr_show_decodes:
+            return
+        total = self._count_report(band, "wspr")
+        self._emit_snr_report(dx_call, band, snr, unix_time, "wspr", "WSPR")
+        dist_km = 0
+        if dx_grid:
+            try:
+                dist_km = int(qth_distance(self.my_grid, dx_grid))
+            except Exception:
+                dist_km = 0
+        country = self.get_country_text(dx_call)
+        timestamp = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(unix_time))
+        if self.args.terminal:
+            print(
+                f"{total:06d} | WSPR | {timestamp} | {dx_call:10} | "
+                f"{dx_grid:6} | {snr:+3d} dB | {country:20} | {dbm:2d} dBm | "
+                f"{dist_km:5} km | {band:4}"
+            )
+        if self.window is not None:
+            self.window.new_spot.emit(
+                {
+                    "counter": total,
+                    "direction": "RX",
+                    "timestamp": timestamp,
+                    "call": dx_call,
+                    "loc": dx_grid,
+                    "rp": f"{snr:+d}",
+                    "country": country,
+                    "freq_offset": 0,
+                    "distance": dist_km,
+                    "md": "WSPR",
+                    "b": band,
+                    "rc": self.args.call or "WSPR",
+                    "rl": self.my_grid,
+                    "range": 0,
+                    "unix_time": unix_time,
+                    "dxcc": self.get_dxcc(dx_call),
+                    "source": "wspr",
+                    "msg": f"{dx_call} {dx_grid} {dbm}".strip(),
+                    "delta_t": delta_t,
+                    "abs_freq_hz": freq_hz,  # absolute Hz, used by BandMap
+                }
+            )
+
+    def _restart_wspr_live(self) -> None:
+        # (Re)start the wspr.live poller for the current callsign, or leave it
+        # stopped when "who heard me" is off or no callsign was given (-c).
+        if self._wspr_live is not None:
+            self._wspr_live.stop()
+            self._wspr_live = None
+        assert self.args is not None
+        if self._config.wspr_show_heard and self.args.call:
+            self._wspr_live = WsprLivePoller(
+                callsign=self.args.call.replace(".", "/"),
+                on_report=self._on_wspr_heard,
+            )
+            self._wspr_live.start()
+
+    def _on_wspr_heard(self, report: dict) -> None:
+        # Called from the wspr.live poller thread or the WSJT-X listener thread
+        # (reports forwarded by the K2K3 Controller) for each report of this
+        # station's WSPR transmission.  Like a PSK Reporter TX report, the row
+        # shows the receiving station at its grid (direction "TX").  The range
+        # is 0 so the local-range filter does not hide distant receivers.
+        assert self.args is not None
+        if not self._config.wspr_show_heard:
+            return
+        with self._wspr_heard_lock:
+            if report["id"] in self._wspr_heard_ids:
+                return
+            if len(self._wspr_heard_ids) > 20000:
+                self._wspr_heard_ids.clear()
+            self._wspr_heard_ids.add(report["id"])
+        call = report["rx_call"]
+        loc = report["rx_grid"]
+        band = report["band"]
+        total = self._count_report(band, "wsprlive")
+        timestamp = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(report["unix_time"]))
+        country = self.get_country_text(call)
+        if self.args.terminal:
+            print(
+                f"{total:06d} | HEARD | {timestamp} | {call:10} | {loc:6} | "
+                f"{report['snr']:+3d} dB | {country:20} | {report['distance_km']:5} km | "
+                f"{band:4}"
+            )
+        if self.window is not None:
+            self.window.new_spot.emit(
+                {
+                    "counter": total,
+                    "direction": "TX",
+                    "timestamp": timestamp,
+                    "call": call,
+                    "loc": loc,
+                    "rp": f"{report['snr']:+d}",
+                    "country": country,
+                    "freq_offset": 0,
+                    "distance": report["distance_km"],
+                    "md": "WSPR",
+                    "b": band,
+                    "rc": call,
+                    "rl": loc,
+                    "range": 0,
+                    "unix_time": report["unix_time"],
+                    "dxcc": self.get_dxcc(call),
+                    "source": "wsprlive",
+                    "msg": f"heard {self.args.call or 'me'} at {report['dbm']} dBm",
+                    "abs_freq_hz": report["freq_hz"],  # absolute Hz, used by BandMap
+                }
+            )
+
     # Mode filter name → set of displayed modes (see DataFilter.modes)
     _MODE_FILTER: dict[str, frozenset[str]] = {
         "FT8": frozenset({"FT8"}),
@@ -749,6 +884,8 @@ class DXSpotter:
     def _on_spot_activated(self, spot_data: dict) -> None:
         # Route a double-clicked spot to the appropriate radio-control path.
         # Mode drives routing; source tag (psk / wsjt / telnet / …) does not.
+        if spot_data.get("source") in ("wspr", "wsprlive"):
+            return  # WSPR beacons and reports are not worked; nothing to tune or reply to
         mode = spot_data.get("md", "").upper()
         print(
             f"Double-click: call={spot_data.get('call')!r} mode={mode!r} "
@@ -1481,6 +1618,8 @@ class DXSpotter:
             )
             self._mqtt_listener.start()
 
+        self._restart_wspr_live()
+
         if self.args.wsjt:
             self.wsjt_listener = WsjtxListener(
                 port=self.args.wsjt_port,
@@ -1492,6 +1631,8 @@ class DXSpotter:
                 on_decode=self._on_wsjt_decode,
                 mcast_addr=cfg.udp_address,
                 reshow_secs=cfg.wsjt_reshow_secs,
+                on_wspr_spot=self._on_wspr_spot,
+                on_wspr_heard=self._on_wspr_heard,
             )
             self.wsjt_listener.start()
             self.window.set_wsjt_status("WSJT-X: waiting…", ok=None)
@@ -1551,6 +1692,8 @@ class DXSpotter:
                 self._mqtt_listener.stop()
             if self.wsjt_listener is not None:
                 self.wsjt_listener.stop()
+            if self._wspr_live is not None:
+                self._wspr_live.stop()
             if self._telnet1 is not None:
                 self._telnet1.stop()
             if self._telnet2 is not None:
@@ -1692,6 +1835,8 @@ class DXSpotter:
             wsjt_reshow_secs=cfg.wsjt_reshow_secs,
             wsjt_no_spot_mins=cfg.wsjt_no_spot_mins,
             wsjt_show_decodes=cfg.wsjt_show_decodes,
+            wspr_show_decodes=cfg.wspr_show_decodes,
+            wspr_show_heard=cfg.wspr_show_heard,
             rig_control_enabled=cfg.rig_control_enabled,
             rig_track_band=cfg.rig_track_band,
             rig_backend=cfg.rig_backend,
@@ -1755,6 +1900,10 @@ class DXSpotter:
         cfg.wsjt_reshow_secs = dlg.wsjt_reshow_secs
         cfg.wsjt_no_spot_mins = dlg.wsjt_no_spot_mins
         cfg.wsjt_show_decodes = dlg.wsjt_show_decodes
+        cfg.wspr_show_decodes = dlg.wspr_show_decodes
+        if dlg.wspr_show_heard != cfg.wspr_show_heard:
+            cfg.wspr_show_heard = dlg.wspr_show_heard
+            self._restart_wspr_live()
         cfg.rig_control_enabled = dlg.rig_control_enabled
         cfg.rig_track_band = dlg.rig_track_band
         cfg.rig_backend = dlg.rig_backend

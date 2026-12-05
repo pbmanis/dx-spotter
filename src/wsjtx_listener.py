@@ -11,6 +11,16 @@ Incoming messages parsed:
 * **Decode (type 2)** — extracts DX callsign / grid, applies the decode filter,
   rate-limits spot emission, and calls :attr:`~WsjtxListener.on_spot`.
 * **Reply echo (type 4)** — logged for diagnostics only.
+* **WSPRDecode (type 10)** — a WSPR spot, from WSJT-X in WSPR mode or from the
+  K2K3 Controller's WSPR panel; rate-limited like Decode and passed to
+  :attr:`~WsjtxListener.on_wspr_spot`.
+* **WSPR heard (type 100, not a WSJT-X message)** — a station that heard this
+  station's WSPR transmission, forwarded by the K2K3 Controller from
+  wspr.live; passed to :attr:`~WsjtxListener.on_wspr_heard` as a report dict.
+
+Only WSJT-X's own Heartbeat, Status and Decode packets set the address that
+commands are sent to, and only Status and Decode set the WSJT-X client id, so
+packets from other programs on the multicast group cannot redirect commands.
 
 Outgoing messages sent:
 
@@ -32,6 +42,10 @@ BusyCallback
     ``(call) → None``
 HeartbeatCallback
     ``() → None``
+WsprSpotCallback
+    ``(dx_call, dx_grid, snr, band, unix_time, delta_t, freq_hz, dbm) → None``
+WsprHeardCallback
+    ``(report) → None``, with the report keys of :func:`wspr_live.parse_reports`.
 """
 import re
 import socket
@@ -52,6 +66,13 @@ def _looks_like_call(s: str) -> bool:
     # Heuristic callsign check against _CALL_RE; used to distinguish calls from
     # signal reports and grid squares in decoded WSJT-X message text.
     return bool(_CALL_RE.match(s.upper()))
+
+
+def _packet_type(data: bytes) -> int:
+    # WSJT-X message type from a datagram header, or -1 if it is not a WSJT-X packet.
+    if len(data) < 12 or struct.unpack('>I', data[:4])[0] != 0xADBCCBDA:
+        return -1
+    return struct.unpack('>I', data[8:12])[0]
 
 
 def _looks_like_grid(s: str) -> bool:
@@ -172,6 +193,11 @@ HeartbeatCallback = Callable[[], None]
 # Signature: (dx_call, band, snr, unix_time, mode) -> None  — called for every
 # decode, including those suppressed by the reshow gate
 DecodeCallback = Callable[[str, str, int, float, str], None]
+# Signature: (dx_call, dx_grid, snr, band, unix_time, delta_t, freq_hz, dbm) -> None
+# — called for each WSPR spot that passes the reshow gate
+WsprSpotCallback = Callable[[str, str, int, str, float, float, int, int], None]
+# Signature: (report) -> None — called for each forwarded "WSPR heard" report
+WsprHeardCallback = Callable[[dict], None]
 
 
 class WsjtxListener:
@@ -193,11 +219,21 @@ class WsjtxListener:
         WSJT-X message type 1 (Status).
     _MSG_DECODE : int
         WSJT-X message type 2 (Decode).
+    _MSG_WSPR_DECODE : int
+        WSJT-X message type 10 (WSPRDecode).
+    _MSG_WSPR_HEARD : int
+        The K2K3 Controller's "WSPR heard" message type (100), outside WSJT-X's range.
+    _WSJT_OWN_TYPES : frozenset of int
+        Message types only WSJT-X sends (Heartbeat, Status, Decode); only these
+        may set the command destination on the first packet.
     """
 
     _MAGIC = 0xADBCCBDA
     _MSG_STATUS = 1
     _MSG_DECODE = 2
+    _MSG_WSPR_DECODE = 10
+    _MSG_WSPR_HEARD = 100
+    _WSJT_OWN_TYPES: frozenset[int] = frozenset({0, 1, 2})
 
     def __init__(self, port: int, my_call: str | None,
                  on_spot: SpotCallback,
@@ -206,7 +242,9 @@ class WsjtxListener:
                  on_heartbeat: 'HeartbeatCallback | None' = None,
                  on_decode: DecodeCallback | None = None,
                  mcast_addr: str = '224.0.0.1',
-                 reshow_secs: int = 300) -> None:
+                 reshow_secs: int = 300,
+                 on_wspr_spot: 'WsprSpotCallback | None' = None,
+                 on_wspr_heard: 'WsprHeardCallback | None' = None) -> None:
         """Initialize the listener; call :meth:`start` to begin receiving packets.
 
         Parameters
@@ -230,8 +268,9 @@ class WsjtxListener:
             Called when a previously busy station resumes calling CQ.
             Signature: ``(call) → None``.
         on_heartbeat : HeartbeatCallback or None, optional
-            Called on the first received packet and on each incoming Heartbeat
-            (type 0).  Signature: ``() → None``.
+            Called on the first received WSJT-X packet (Heartbeat, Status or
+            Decode) and on each incoming Heartbeat (type 0).
+            Signature: ``() → None``.
         on_decode : DecodeCallback or None, optional
             Called (on the listener thread) for every decode of a spottable
             station once the band is known, including decodes suppressed by
@@ -244,6 +283,17 @@ class WsjtxListener:
             Minimum seconds between successive spot-table entries for the same
             callsign, message kind and band (rate-limiting gate).  Default is
             ``300`` (5 minutes).
+        on_wspr_spot : WsprSpotCallback or None, optional
+            Called (on the listener thread) for each WSPR spot (type 10) that
+            passes the rate-limiting gate.  The band comes from the spot's own
+            RF frequency, so no WSJT-X Status is needed.
+            Signature: ``(dx_call, dx_grid, snr, band, unix_time, delta_t,
+            freq_hz, dbm) → None``.
+        on_wspr_heard : WsprHeardCallback or None, optional
+            Called (on the listener thread) for each "WSPR heard" report
+            (type 100) forwarded by the K2K3 Controller.  Not rate-limited:
+            reports carry a unique spot id for the caller to de-duplicate.
+            Signature: ``(report) → None``.
         """
         self.port = port
         self.my_call = my_call.upper() if my_call else None
@@ -252,6 +302,8 @@ class WsjtxListener:
         self.on_call_active = on_call_active
         self.on_heartbeat = on_heartbeat
         self.on_decode = on_decode
+        self.on_wspr_spot = on_wspr_spot
+        self.on_wspr_heard = on_wspr_heard
         self._mcast_addr = mcast_addr
         self._reshow_secs = reshow_secs
         self._dial_freq = 0
@@ -340,7 +392,8 @@ class WsjtxListener:
                 try:
                     data, addr = recv_sock.recvfrom(65536)
                     pkts_rx += 1
-                    if self._wsjt_host is None:
+                    if (self._wsjt_host is None
+                            and _packet_type(data) in self._WSJT_OWN_TYPES):
                         self._wsjt_host     = addr[0]
                         self._wsjt_src_port = addr[1]
                         print(f"WSJT-X: first packet from {addr[0]}:{addr[1]}"
@@ -616,14 +669,16 @@ class WsjtxListener:
         12: 'LoggedADIF', 13: 'HighlightCall', 14: 'SwitchConfig', 15: 'Configure',
     }
 
-    def _latch_wsjt_source(self, addr: 'tuple[str, int] | None') -> None:
+    def _latch_wsjt_source(self, addr: 'tuple[str, int] | None', client_id: str = '') -> None:
         # Point outgoing commands at the real WSJT-X instance.  On a multicast
-        # group, companion apps (JTAlert, GridTracker, RUMlogNG) also send
-        # packets, so the first datagram seen in _run may not be WSJT-X's.
-        # Status (type 1) and Decode (type 2) are emitted only by WSJT-X
-        # itself, so whenever one arrives we (re)latch the command destination
-        # to its source address — correcting a wrong initial latch and
-        # following WSJT-X if its source port changes.
+        # group, companion apps (JTAlert, GridTracker, RUMlogNG, the K2K3
+        # Controller) also send packets, so the first datagram seen in _run may
+        # not be WSJT-X's.  Status (type 1) and Decode (type 2) are emitted only
+        # by WSJT-X itself, so whenever one arrives we (re)latch the command
+        # destination and client id to it — correcting a wrong initial latch
+        # and following WSJT-X if its source port changes.
+        if client_id:
+            self._wsjt_client_id = client_id
         if addr is None:
             return
         if (self._wsjt_host, self._wsjt_src_port) != (addr[0], addr[1]):
@@ -640,8 +695,6 @@ class WsjtxListener:
             r.uint32()            # schema
             mtype     = r.uint32()
             client_id = r.utf8()
-            if client_id:
-                self._wsjt_client_id = client_id
 
             if mtype == 0:  # Heartbeat from WSJT-X
                 if self.on_heartbeat:
@@ -650,7 +703,7 @@ class WsjtxListener:
                 # print(f"WSJT-X ← {name} (type={mtype}  {len(data)}B  id={client_id!r})")
 
             elif mtype == self._MSG_STATUS:
-                self._latch_wsjt_source(addr)
+                self._latch_wsjt_source(addr, client_id)
                 self._dial_freq = r.uint64()
                 self._wsjt_mode = r.utf8()
                 dx_call  = r.utf8()
@@ -692,7 +745,7 @@ class WsjtxListener:
                     print("WSJT-X Reply echo ← (parse error)")
 
             elif mtype == self._MSG_DECODE:
-                self._latch_wsjt_source(addr)
+                self._latch_wsjt_source(addr, client_id)
                 self._last_decode_time = time.time()  # stamp before any filtering
                 r.bool_()                   # new
                 ms       = r.uint32()       # ms since midnight UTC (exact integer)
@@ -749,6 +802,50 @@ class WsjtxListener:
                 self._call_times[gate_key] = now
 
                 self.on_spot(dx_call, dx_grid, snr, df, mode, band, unix_time, msg, delta_t, freq_hz, kind)
+
+            elif mtype == self._MSG_WSPR_DECODE:
+                r.bool_()                  # new
+                ms       = r.uint32()      # slot start, ms since midnight UTC
+                snr      = r.int32()
+                delta_t  = r.float64()
+                freq_hz  = r.uint64()      # RF frequency of the transmission
+                r.int32()                  # drift Hz
+                dx_call  = r.utf8().strip('<>').upper()
+                dx_grid  = r.utf8()
+                dbm      = r.int32()
+                band     = freq_to_band(freq_hz)
+                # Unresolved hashes and out-of-band frequencies cannot be placed.
+                if (self.on_wspr_spot is None or dx_call in ('', '...')
+                        or band.endswith('MHz')):
+                    return
+                now = time.time()
+                unix_time = now - (now % 86400) + ms / 1000.0
+                if unix_time > now + 60:   # slot began before UTC midnight
+                    unix_time -= 86400
+                gate_key = f"{dx_call}|wspr|{band}"
+                if now - self._call_times.get(gate_key, 0.0) < self._reshow_secs:
+                    return
+                self._call_times[gate_key] = now
+                self.on_wspr_spot(dx_call, dx_grid, snr, band, unix_time, delta_t, freq_hz, dbm)
+
+            elif mtype == self._MSG_WSPR_HEARD:
+                if self.on_wspr_heard is None:
+                    return
+                spot_id   = r.uint64()
+                unix_time = r.uint64()     # UTC slot start, Unix seconds
+                snr       = r.int32()
+                freq_hz   = r.uint64()     # frequency the receiver heard us on
+                dbm       = r.int32()
+                distance  = r.uint32()     # km
+                rx_call   = r.utf8()
+                rx_grid   = r.utf8()
+                band      = freq_to_band(freq_hz)
+                self.on_wspr_heard({
+                    'id': spot_id, 'unix_time': float(unix_time),
+                    'band': '' if band.endswith('MHz') else band,
+                    'rx_call': rx_call, 'rx_grid': rx_grid, 'distance_km': distance,
+                    'freq_hz': freq_hz, 'dbm': dbm, 'snr': snr,
+                })
 
             else:
                 # Log anything else WSJT-X sends so we can see all traffic

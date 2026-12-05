@@ -49,7 +49,12 @@ TIME_AXIS_PADDING: float = 0.05
 # SNR axis range (dB) when the popup is shown; zoom and pan can change it.
 SNR_RANGE_DB: tuple[float, float] = (-25.0, 10.0)
 # Report source -> legend label, in drawing order
-SOURCE_LABELS: dict[str, str] = {"wsjt": "WSJT-X", "psk": "PSKR", "cluster": "Cluster"}
+SOURCE_LABELS: dict[str, str] = {
+    "wsjt": "WSJT-X",
+    "wspr": "WSPR",
+    "psk": "PSKR",
+    "cluster": "Cluster",
+}
 # WSJT-X reports share one receiver (this station), so only they are joined
 # by a line; they are drawn as circles whatever the mode.
 WSJT_SYMBOL: str = "o"

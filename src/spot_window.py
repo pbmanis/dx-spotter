@@ -72,13 +72,15 @@ _SPOT_ROLE = Qt.ItemDataRole.UserRole + 1
 
 # Source abbreviations shown in the Src column.
 _SRC_ABBR: dict[str, str] = {
-    'psk': 'P', 'wsjt': 'W',
+    'psk': 'P', 'wsjt': 'W', 'wspr': 'R', 'wsprlive': 'H',
     'telnet1': 'T1', 'telnet2': 'T2', 'telnet3': 'T3', 'telnet4': 'T4',
 }
 # Brightness of a dimmed row (call in a QSO) relative to its normal colors
 _DIM_FACTOR: float = 0.75
 # Order of the sources in a combined Src label (e.g. "W+P+T1")
-_SOURCE_ORDER: tuple[str, ...] = ('wsjt', 'psk', 'telnet1', 'telnet2', 'telnet3', 'telnet4')
+_SOURCE_ORDER: tuple[str, ...] = (
+    'wsjt', 'wspr', 'wsprlive', 'psk', 'telnet1', 'telnet2', 'telnet3', 'telnet4'
+)
 
 # Columns visible in Laptop Mode.
 _LAPTOP_COLS: frozenset[str] = frozenset(

@@ -71,6 +71,8 @@ class SettingsDialog(QDialog):
         wsjt_reshow_secs: int = 300,
         wsjt_no_spot_mins: int = 2,
         wsjt_show_decodes: bool = True,
+        wspr_show_decodes: bool = True,
+        wspr_show_heard: bool = True,
         rig_control_enabled: bool = False,
         rig_track_band: bool = True,
         rig_backend: str = "commander",
@@ -139,6 +141,12 @@ class SettingsDialog(QDialog):
             Whether WSJT-X decodes are added to the spot table and (when
             ``-t``/``--terminal`` is active) printed to the terminal.
             Default ``True``.
+        wspr_show_decodes : bool, optional
+            Whether WSPR spots (such as those from the K2K3 Controller's WSPR
+            panel) are added to the spot table and map.  Default ``True``.
+        wspr_show_heard : bool, optional
+            Whether stations that heard this callsign's WSPR transmissions are
+            fetched from wspr.live and shown.  Default ``True``.
         rig_control_enabled : bool, optional
             Whether rig control (double-click QSY) is active.  Applies to
             whichever backend ``rig_backend`` selects.  Default ``False``.
@@ -335,6 +343,15 @@ class SettingsDialog(QDialog):
 
         self._wsjt_show_cb = QCheckBox("Show WSJT-X decodes (table + terminal)")
         self._wsjt_show_cb.setChecked(wsjt_show_decodes)
+        self._wspr_show_cb = QCheckBox("Show WSPR decodes (table + map)")
+        self._wspr_show_cb.setChecked(wspr_show_decodes)
+        self._wspr_heard_cb = QCheckBox("Show who heard me (wspr.live)")
+        self._wspr_heard_cb.setChecked(wspr_show_heard)
+        self._wspr_heard_cb.setToolTip(
+            "Shows stations that heard your WSPR transmissions. Reports forwarded by "
+            "the K2K3 Controller arrive on the WSJT-X UDP port; DX Spotter's own "
+            "wspr.live polling (every 5 minutes) needs your callsign (-c CALL)."
+        )
 
         udp_form.addRow("UDP Server Address:", self._addr_edit)
         udp_form.addRow("UDP Port:", self._port_spin)
@@ -342,6 +359,8 @@ class SettingsDialog(QDialog):
         udp_form.addRow("Call Re-show Interval:", self._reshow_spin)
         udp_form.addRow("No-decode warning after:", self._no_spot_spin)
         udp_form.addRow("", self._wsjt_show_cb)
+        udp_form.addRow("", self._wspr_show_cb)
+        udp_form.addRow("", self._wspr_heard_cb)
 
         udp_note = QLabel(
             "Use 224.0.0.1 (multicast) so multiple apps (RUMlogNG, GridTracker…) "
@@ -818,6 +837,16 @@ class SettingsDialog(QDialog):
     def wsjt_show_decodes(self) -> bool:
         """Whether WSJT-X decodes should be shown in the table and terminal."""
         return self._wsjt_show_cb.isChecked()
+
+    @property
+    def wspr_show_decodes(self) -> bool:
+        """Whether WSPR spots should be shown in the table and map."""
+        return self._wspr_show_cb.isChecked()
+
+    @property
+    def wspr_show_heard(self) -> bool:
+        """Whether stations that heard this callsign's WSPR transmissions are shown."""
+        return self._wspr_heard_cb.isChecked()
 
     @property
     def rig_control_enabled(self) -> bool:
