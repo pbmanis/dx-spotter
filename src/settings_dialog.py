@@ -49,7 +49,9 @@ class SettingsDialog(QDialog):
       RumLogNG CloudKit database.  The RumLogNG option is disabled when the
       database file cannot be found on disk.
     * **Station** — operator's Maidenhead grid square (6 characters).
-    * **WSJT-X Network** — UDP multicast address and port number.
+    * **UDP Network (WSJT-X and WSPR)** — UDP multicast address and port
+      number, shared by WSJT-X and the K2K3 Controller's WSPR spots.
+    * **WSJT-X** and **WSPR** — which decodes and reports are shown.
 
     Result values are read back through the read-only properties
     :attr:`my_grid`, :attr:`log_source`, :attr:`adif_path`,
@@ -66,6 +68,7 @@ class SettingsDialog(QDialog):
         adif_path: str,
         udp_address: str,
         udp_port: int,
+        my_call: str = "",
         my_grid: str = "FM05kw",
         rx_grid_prefixes: list[str] | None = None,
         wsjt_reshow_secs: int = 300,
@@ -125,6 +128,9 @@ class SettingsDialog(QDialog):
             Current WSJT-X UDP multicast address (pre-fills the address field).
         udp_port : int
             Current WSJT-X UDP port (pre-fills the port spinner).
+        my_call : str, optional
+            Operator's callsign (default empty: none).  The ``-c``/``--call``
+            option overrides it.
         my_grid : str, optional
             Operator's Maidenhead grid square (default ``'FM05kw'``).
         rx_grid_prefixes : list[str] or None, optional
@@ -293,12 +299,19 @@ class SettingsDialog(QDialog):
         self._update_log_source_ui()
 
         self._src_group.idToggled.connect(
-            lambda _id, checked: (self._update_log_source_ui() if checked else None)
+            lambda _id, checked: self._update_log_source_ui() if checked else None
         )
 
         # ── Station ───────────────────────────────────────────────────────────
         station_box = QGroupBox("Station")
         station_form = QFormLayout(station_box)
+        self._call_edit = QLineEdit(my_call.upper())
+        self._call_edit.setMaxLength(12)
+        self._call_edit.setPlaceholderText("e.g. NC3G")
+        self._call_edit.setToolTip(
+            "Used for the WSPR map and wspr.live reports; the -c option overrides it"
+        )
+        station_form.addRow("My Callsign:", self._call_edit)
         self._grid_edit = QLineEdit(my_grid.upper())
         self._grid_edit.setMaxLength(6)
         self._grid_edit.setPlaceholderText("e.g. FM05kw")
@@ -313,9 +326,13 @@ class SettingsDialog(QDialog):
         )
         display_form.addRow("SNR Plot Background:", self._snr_background_button)
 
-        # ── WSJT-X network ───────────────────────────────────────────────────
-        udp_box = QGroupBox("WSJT-X Network")
+        # ── UDP network, WSJT-X and WSPR ─────────────────────────────────────
+        udp_box = QGroupBox("UDP Network (WSJT-X and WSPR)")
         udp_form = QFormLayout(udp_box)
+        wsjt_box = QGroupBox("WSJT-X")
+        wsjt_form = QFormLayout(wsjt_box)
+        wspr_box = QGroupBox("WSPR (K2K3 Controller)")
+        wspr_form = QFormLayout(wspr_box)
         self._addr_edit = QLineEdit(udp_address)
         self._port_spin = QSpinBox()
         self._port_spin.setRange(1024, 65535)
@@ -355,16 +372,18 @@ class SettingsDialog(QDialog):
 
         udp_form.addRow("UDP Server Address:", self._addr_edit)
         udp_form.addRow("UDP Port:", self._port_spin)
-        udp_form.addRow("Reporter Grid Prefixes:", self._rx_grid_edit)
-        udp_form.addRow("Call Re-show Interval:", self._reshow_spin)
-        udp_form.addRow("No-decode warning after:", self._no_spot_spin)
-        udp_form.addRow("", self._wsjt_show_cb)
-        udp_form.addRow("", self._wspr_show_cb)
-        udp_form.addRow("", self._wspr_heard_cb)
+        wsjt_form.addRow("Reporter Grid Prefixes:", self._rx_grid_edit)
+        wsjt_form.addRow("Call Re-show Interval:", self._reshow_spin)
+        wsjt_form.addRow("No-decode warning after:", self._no_spot_spin)
+        wsjt_form.addRow("", self._wsjt_show_cb)
+        wspr_form.addRow("", self._wspr_show_cb)
+        wspr_form.addRow("", self._wspr_heard_cb)
 
         udp_note = QLabel(
             "Use 224.0.0.1 (multicast) so multiple apps (RUMlogNG, GridTracker…) "
-            "each receive their own copy.  UDP changes take effect on next launch."
+            "each receive their own copy.  WSPR spots arrive on the same address "
+            "and port; set them in the K2K3 Controller's Settings, WSPR tab, "
+            '"Send spots to".  UDP changes take effect on next launch.'
         )
         udp_note.setWordWrap(True)
         udp_note.setStyleSheet("color: #999999; font-size: 10pt;")
@@ -454,7 +473,7 @@ class SettingsDialog(QDialog):
 
         self._update_rig_backend_ui()
         self._backend_group.idToggled.connect(
-            lambda _id, checked: (self._update_rig_backend_ui() if checked else None)
+            lambda _id, checked: self._update_rig_backend_ui() if checked else None
         )
 
         cmd_note = QLabel(
@@ -684,9 +703,11 @@ class SettingsDialog(QDialog):
         tab_wsjt = QWidget()
         tab_wsjt_layout = QVBoxLayout(tab_wsjt)
         tab_wsjt_layout.addWidget(udp_box)
+        tab_wsjt_layout.addWidget(wsjt_box)
+        tab_wsjt_layout.addWidget(wspr_box)
         tab_wsjt_layout.addWidget(udp_note)
         tab_wsjt_layout.addStretch()
-        tabs.addTab(tab_wsjt, "WSJT-X")
+        tabs.addTab(tab_wsjt, "WSJT-X / WSPR")
 
         tab_pskr = QWidget()
         tab_pskr_layout = QVBoxLayout(tab_pskr)
@@ -789,6 +810,11 @@ class SettingsDialog(QDialog):
         self._update_cty_label()
 
     # -- result properties -----------------------------------------------------
+
+    @property
+    def my_call(self) -> str:
+        """Operator's callsign entered in the dialog (stripped, upper-case)."""
+        return self._call_edit.text().strip().upper()
 
     @property
     def my_grid(self) -> str:

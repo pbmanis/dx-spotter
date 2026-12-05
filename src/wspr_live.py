@@ -1,4 +1,4 @@
-"""wspr.live "who heard me" poller for DX Spotter.
+"""wspr.live "who heard me" poller and map query for DX Spotter.
 
 Asks the public wspr.live database (https://wspr.live, a read-only ClickHouse
 query interface) every few minutes for WSPR spots in which the operator's
@@ -6,6 +6,10 @@ callsign was the transmitter, and passes each report not seen before to a
 callback. Spots reach wspr.live a few minutes after their 2-minute slot, so
 every query covers a window longer than the poll interval and reports are
 de-duplicated by their wsprnet id.
+
+:func:`fetch_map_spots` makes a one-time query for the spots in which the
+operator's callsign was either the transmitter or the receiver, for the WSPR
+mode of the World Map (:mod:`grayline_view`).
 
 Queries follow the wspr.live usage notes: GET requests only, filtered by time,
 and far below the limit of 20 requests per minute. The service is free for
@@ -37,6 +41,7 @@ WSPR_LIVE_URL: str = "https://db1.wspr.live/"
 POLL_INTERVAL_S: float = 300.0
 WINDOW_MINUTES: int = 60
 MAX_ROWS: int = 500
+MAP_MAX_ROWS: int = 2000  # newest spots kept by fetch_map_spots
 _MAX_SEEN_IDS: int = 5000
 
 # wspr.live band codes (the leading digits of the frequency in MHz) and band names.
@@ -59,6 +64,27 @@ _CALL_RE = re.compile(r"^[A-Z0-9/]{3,12}$")
 ReportCallback = Callable[[dict], None]
 
 
+def _checked_call(callsign: str) -> str:
+    # Upper-case callsign, safe to put in a query; ValueError if it is not.
+    call = callsign.strip().upper()
+    if not _CALL_RE.match(call):
+        raise ValueError(f"unsupported callsign {callsign!r}")
+    return call
+
+
+def _slot_time(text: str) -> float:
+    # Unix time of a wspr.live UTC time string.
+    return float(calendar.timegm(time.strptime(text, "%Y-%m-%d %H:%M:%S")))
+
+
+def _query(url: str, query: str) -> bytes:
+    # GET a wspr.live query; OSError on a network error.
+    with urllib.request.urlopen(
+        f"{url}?query={urllib.parse.quote_plus(query)}", timeout=30
+    ) as reply:
+        return reply.read()
+
+
 def build_query(callsign: str, window_minutes: int = WINDOW_MINUTES) -> str:
     """Return the wspr.live SQL query for recent reports of ``callsign``.
 
@@ -79,9 +105,7 @@ def build_query(callsign: str, window_minutes: int = WINDOW_MINUTES) -> str:
     ValueError
         If the callsign contains anything but letters, digits and ``/``.
     """
-    call = callsign.strip().upper()
-    if not _CALL_RE.match(call):
-        raise ValueError(f"unsupported callsign {callsign!r}")
+    call = _checked_call(callsign)
     return (
         "SELECT id, time, band, rx_sign, rx_loc, distance, frequency, power, snr "
         f"FROM wspr.rx WHERE tx_sign = '{call}' "
@@ -112,9 +136,7 @@ def parse_reports(body: bytes) -> list[dict]:
             reports.append(
                 {
                     "id": int(row["id"]),
-                    "unix_time": float(
-                        calendar.timegm(time.strptime(row["time"], "%Y-%m-%d %H:%M:%S"))
-                    ),
+                    "unix_time": _slot_time(row["time"]),
                     "band": BAND_NAMES.get(int(row["band"]), ""),
                     "rx_call": str(row["rx_sign"]),
                     "rx_grid": str(row["rx_loc"]),
@@ -127,6 +149,110 @@ def parse_reports(body: bytes) -> list[dict]:
         except (KeyError, TypeError, ValueError):
             continue
     return reports
+
+
+def build_map_query(callsign: str, window_minutes: int) -> str:
+    """Return the wspr.live SQL query for recent spots to or from ``callsign``.
+
+    Parameters
+    ----------
+    callsign : str
+        The operator's callsign, as transmitter or receiver; letters, digits
+        and ``/`` only.
+    window_minutes : int
+        How far back to look.
+
+    Returns
+    -------
+    str
+        The query, ending in ``FORMAT JSON``.
+
+    Raises
+    ------
+    ValueError
+        If the callsign contains anything but letters, digits and ``/``.
+    """
+    call = _checked_call(callsign)
+    return (
+        "SELECT id, time, band, tx_sign, tx_loc, rx_sign, rx_loc, distance, "
+        "frequency, power, snr "
+        f"FROM wspr.rx WHERE (tx_sign = '{call}' OR rx_sign = '{call}') "
+        f"AND time > now() - INTERVAL {int(window_minutes)} MINUTE "
+        f"ORDER BY time DESC LIMIT {MAP_MAX_ROWS} FORMAT JSON"
+    )
+
+
+def parse_spots(body: bytes) -> list[dict]:
+    """Parse a wspr.live ``FORMAT JSON`` response of :func:`build_map_query`.
+
+    Parameters
+    ----------
+    body : bytes
+        The HTTP response body.
+
+    Returns
+    -------
+    list of dict
+        One dict per row, newest first, with keys ``id`` (int),
+        ``unix_time`` (float, UTC slot start), ``band`` (str, empty for an
+        unknown band code), ``tx_call``, ``tx_grid``, ``rx_call``,
+        ``rx_grid`` (str), ``distance_km``, ``freq_hz``, ``dbm`` and ``snr``
+        (int). Malformed rows are skipped.
+    """
+    spots = []
+    for row in json.loads(body).get("data", []):
+        try:
+            spots.append(
+                {
+                    "id": int(row["id"]),
+                    "unix_time": _slot_time(row["time"]),
+                    "band": BAND_NAMES.get(int(row["band"]), ""),
+                    "tx_call": str(row["tx_sign"]),
+                    "tx_grid": str(row["tx_loc"]),
+                    "rx_call": str(row["rx_sign"]),
+                    "rx_grid": str(row["rx_loc"]),
+                    "distance_km": int(row["distance"]),
+                    "freq_hz": int(row["frequency"]),
+                    "dbm": int(row["power"]),
+                    "snr": int(row["snr"]),
+                }
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+    return spots
+
+
+def fetch_map_spots(
+    callsign: str, window_minutes: int, url: str = WSPR_LIVE_URL
+) -> list[dict]:
+    """Query wspr.live once for recent spots to or from ``callsign``.
+
+    Blocks for the duration of the request, so call it from a background
+    thread.
+
+    Parameters
+    ----------
+    callsign : str
+        The operator's callsign, as transmitter or receiver.
+    window_minutes : int
+        How far back to look.
+    url : str, optional
+        Query endpoint (replaceable for tests).  Default :data:`WSPR_LIVE_URL`.
+
+    Returns
+    -------
+    list of dict
+        At most :data:`MAP_MAX_ROWS` spots, newest first; see
+        :func:`parse_spots`.
+
+    Raises
+    ------
+    OSError
+        On a network error.
+    ValueError
+        For an unsupported callsign or a malformed response.
+    """
+    return parse_spots(_query(url, build_map_query(callsign, window_minutes)))
 
 
 class WsprLivePoller:
@@ -182,10 +308,7 @@ class WsprLivePoller:
             recorded in :attr:`last_error`.
         """
         try:
-            query = build_query(self.callsign)
-            url = f"{self._url}?query={urllib.parse.quote_plus(query)}"
-            with urllib.request.urlopen(url, timeout=30) as reply:
-                reports = parse_reports(reply.read())
+            reports = parse_reports(_query(self._url, build_query(self.callsign)))
         except (OSError, ValueError) as exc:
             self.last_error = str(exc)
             return []

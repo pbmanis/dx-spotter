@@ -120,6 +120,10 @@ SUN_WINDOW_WIDTH_FACTORS: tuple[tuple[float, float], ...] = (
     (30.0, 2.33),
     (60.0, 1.67),
 )
+# Marker size factor outside every window (the markers grow with the width
+# factor nearer sunrise or sunset): marker size is MAP_MARKER_SIZE (or the
+# Spots-mode size) times max(width factor, FAR_MARKER_FACTOR).
+FAR_MARKER_FACTOR: float = 1.5
 
 
 @dataclass(frozen=True)
@@ -887,7 +891,7 @@ def add_grayline_qso_paths(
             path_points(station, other.target),
             MAP_OTHER_COLOR,
             width=MAP_OTHER_WIDTH * factor,
-            marker_size=MAP_MARKER_SIZE * factor,
+            marker_size=MAP_MARKER_SIZE * max(factor, FAR_MARKER_FACTOR),
             tip=tip,
             z_value=5.0 + factor,  # wider on top, all under the grayline QSOs
             layer="other",
@@ -917,7 +921,7 @@ def add_grayline_qso_paths(
             ),
             MAP_TERMINATOR_COLORS[terminator] if terminator else "k",
             width=MAP_GRAYLINE_WIDTH * factor,
-            marker_size=MAP_MARKER_SIZE * factor,
+            marker_size=MAP_MARKER_SIZE * max(factor, FAR_MARKER_FACTOR),
             tip=tip,
             z_value=(20.0 if terminator else 10.0) + factor,
             category=qso.band,

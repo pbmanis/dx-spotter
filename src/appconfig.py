@@ -41,6 +41,10 @@ class AppConfig:
     adif_path : str
         Filesystem path to the ADIF log file.  Ignored when
         ``log_source == 'rumlogng'``.
+    my_call : str
+        Operator's callsign, used when ``-c``/``--call`` is not given (e.g.
+        for the World Map's WSPR mode and the wspr.live "heard me" poller);
+        empty for none.
     my_grid : str
         Operator's Maidenhead grid square (e.g. ``'FM05kw'``).  Used to
         compute the distance from the operator's QTH to each DX station.
@@ -89,8 +93,8 @@ class AppConfig:
         Row visibility filter: ``'all'``, ``'dxcc_only'``, or
         ``'unconfirmed'``.
     grayline_mode : str
-        "Show" mode of the World Map pane at the last quit: ``'Log'`` or
-        ``'Spots'``.
+        "Show" mode of the World Map pane at the last quit: ``'Log'``,
+        ``'Spots'`` or ``'WSPR'``.
     snr_plot_background : str
         Background color of the command-click SNR history plot: a Qt color
         name or ``'#rrggbb'``.  Default ``'black'``.
@@ -222,6 +226,7 @@ class AppConfig:
     udp_address: str = "224.0.0.1"
     log_source: str = "adif"
     adif_path: str = ""
+    my_call: str = ""
     my_grid: str = "FM05kw"
     band: str = "10m"
     mode: str = "FC"
@@ -336,6 +341,7 @@ def load_config() -> AppConfig:
     cfg.adif_path = str(adif.get("path", cfg.adif_path))
 
     filt = data.get("filters", {})
+    cfg.my_call = str(filt.get("my_call", cfg.my_call))
     cfg.my_grid = str(filt.get("my_grid", cfg.my_grid))
     cfg.band = str(filt.get("band", cfg.band))
     cfg.mode = str(filt.get("mode", cfg.mode))
@@ -455,6 +461,7 @@ log_source = "{cfg.log_source}"
 path       = "{cfg.adif_path}"
 
 [filters]
+my_call       = "{cfg.my_call}"
 my_grid       = "{cfg.my_grid}"
 band          = "{cfg.band}"
 mode          = "{cfg.mode}"

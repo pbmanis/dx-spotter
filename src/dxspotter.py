@@ -151,6 +151,7 @@ class DXSpotter:
         self._current_adif_path: str = ""
         self._criterion: str = "mixed"
         self._config: AppConfig = AppConfig()
+        self._cli_call: str | None = None  # -c/--call, which overrides cfg.my_call
         self._last_wsjt_heartbeat: float = 0.0  # epoch of most recent HB from WSJT-X
         self._rig_freq_khz: float = (
             0.0  # latest RX freq from the active rig-control backend (GIL-safe)
@@ -314,20 +315,21 @@ class DXSpotter:
         """Build the PSK Reporter MQTT subscription topic string from current filter settings.
 
         The topic uses MQTT wildcards (``+`` = any single level, ``#`` = any
-        subtree) so the broker delivers only spots that match the configured
-        band and callsign.  The mode is always a wildcard: the mode filter is
-        applied at display time so it can change without a resubscribe.
+        subtree) so the broker delivers only spots on the configured band.
+        The levels after the band (mode, sender and receiver call, locator
+        and country) are all wildcards: the mode filter is applied at display
+        time so it can change without a resubscribe, and the operator's own
+        TX reports are recognized by their sender call in the payload.
 
         Returns
         -------
         str
             MQTT topic in the PSK Reporter v2 filter format:
-            ``pskr/filter/v2/{band}/+/+/+/+/+/+/{call}/#``.
+            ``pskr/filter/v2/{band}/#``.
         """
         assert self.args is not None
         band = self.args.band if self.args.band else "+"
-        call = self.args.call.upper() if self.args.call else "+"
-        return f"pskr/filter/v2/{band}/+/+/+/+/+/+/{call}/#"
+        return f"pskr/filter/v2/{band}/#"
 
     # -- settings / restart (called from Qt main thread via signals) ----------
 
@@ -1158,6 +1160,7 @@ class DXSpotter:
             snr_history_provider=self.window.snr_history,
             snr_plot_background=self._config.snr_plot_background,
             callinfo=self.cinfo,
+            wspr_callsign_provider=lambda: (self.args.call or "").replace(".", "/"),
         )
         self._grayline_view.set_max_range(self.args.range)
         self.window.spot_filter_changed.connect(self._grayline_view.refresh_spots)
@@ -1476,6 +1479,8 @@ class DXSpotter:
         cli = parser.parse_args(argv)
 
         # Merge: CLI wins over config when explicitly provided.
+        self._cli_call = cli.call
+        cli.call = cli.call or cfg.my_call or None
         cli.my_grid = cfg.my_grid
         cli.max_spot_age = cfg.max_spot_age
         cli.enable_skimmer_spots = cfg.enable_skimmer_spots
@@ -1830,6 +1835,7 @@ class DXSpotter:
             adif_path=self._current_adif_path,
             udp_address=cfg.udp_address,
             udp_port=cfg.wsjt_port,
+            my_call=cfg.my_call,
             my_grid=self.my_grid,
             rx_grid_prefixes=cfg.rx_grid_prefixes,
             wsjt_reshow_secs=cfg.wsjt_reshow_secs,
@@ -1889,6 +1895,14 @@ class DXSpotter:
         self.args.wsjt_port = dlg.udp_port
         self.my_grid = dlg.my_grid
         cfg.my_grid = dlg.my_grid
+        cfg.my_call = dlg.my_call
+        call_changed: bool = (
+            not self._cli_call and (cfg.my_call or None) != self.args.call
+        )
+        if call_changed:
+            self.args.call = cfg.my_call or None
+            if self.wsjt_listener is not None:
+                self.wsjt_listener.my_call = self.args.call
         self.window.set_station_info(self.args.call or "", self.my_grid)
         if self._grayline_view is not None:
             self._grayline_view.set_center_grid(self.my_grid)
@@ -1901,7 +1915,7 @@ class DXSpotter:
         cfg.wsjt_no_spot_mins = dlg.wsjt_no_spot_mins
         cfg.wsjt_show_decodes = dlg.wsjt_show_decodes
         cfg.wspr_show_decodes = dlg.wspr_show_decodes
-        if dlg.wspr_show_heard != cfg.wspr_show_heard:
+        if dlg.wspr_show_heard != cfg.wspr_show_heard or call_changed:
             cfg.wspr_show_heard = dlg.wspr_show_heard
             self._restart_wspr_live()
         cfg.rig_control_enabled = dlg.rig_control_enabled

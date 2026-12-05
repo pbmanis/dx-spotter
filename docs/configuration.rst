@@ -32,12 +32,21 @@ Station section
   (e.g. ``FN31pr``).  Used for distance calculations and the WSJT-X range
   filter.
 
-WSJT-X Network section
-~~~~~~~~~~~~~~~~~~~~~~~
+WSJT-X / WSPR tab
+~~~~~~~~~~~~~~~~~
+
+**UDP Network (WSJT-X and WSPR)**
 
 * **UDP Server Address** — multicast or unicast address.  Recommended:
   ``224.0.0.1`` (multicast).  Must match WSJT-X Settings → Reporting.
 * **UDP Port** — port number (default ``2237``).  Must match WSJT-X.
+
+WSPR spots and "who heard me" reports from the K2K3 Controller arrive on the
+same address and port; set them in the controller's Settings → WSPR →
+"Send spots to".
+
+**WSJT-X**
+
 * **Reporter Grid Prefixes** — space-separated list of two-character
   Maidenhead prefixes (e.g. ``FM FN FL EL EN EM``).  Leave blank to accept
   reports from all reporters worldwide.
@@ -46,6 +55,15 @@ WSJT-X Network section
   disable.
 * **No-decode warning after** — minutes of silence (no WSJT-X decode
   packets) before the WSJT-X status indicator turns yellow (default ``2``).
+* **Show WSJT-X decodes** — adds WSJT-X decodes to the table and terminal.
+
+**WSPR (K2K3 Controller)**
+
+* **Show WSPR decodes** — adds the controller's WSPR decodes to the table
+  and map (Src ``R``).
+* **Show who heard me** — adds stations that heard your WSPR transmissions
+  (Src ``H``), from reports the controller forwards and from DX Spotter's own
+  wspr.live polling, which needs ``-c CALL``.
 
 Rig Control section
 ~~~~~~~~~~~~~~~~~~~

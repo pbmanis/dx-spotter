@@ -6,9 +6,14 @@ decode, and the PSK Reporter and DX cluster reports that pass the app's
 filters, including those the reshow gates keep out of the spot table.
 :class:`SnrHistoryPopup` plots those reports over a parent widget (the
 grayline map), one color per station, against minutes relative to the time
-the plot was made (0 at the right, history negative).  WSJT-X reports are
+the plot was made (0 at the right, history negative); in the map's WSPR
+mode it plots the queried wspr.live spots over the whole WSPR window
+instead.  WSJT-X reports are
 circles joined by a line; PSK Reporter and cluster reports are symbols by
-mode (:data:`MODE_SYMBOLS`).  The local WSJT-X reports are the most salient:
+mode (:data:`MODE_SYMBOLS`), and WSPR map reports by band
+(:data:`BAND_SYMBOLS`), open for stations this station heard and filled for
+stations spotting it, which are also joined by a line per band
+(:data:`LINE_SOURCES`).  The local WSJT-X reports are the most salient:
 for a station with WSJT-X reports, they are drawn on top and its PSK
 Reporter and cluster symbols are partly transparent
 (:data:`SECONDARY_ALPHA`).  The SNR axis starts at :data:`SNR_RANGE_DB`, and
@@ -47,17 +52,24 @@ MAX_MINOR_TICKS: int = 90
 # label, which pyqtgraph hides if it would extend past the axis.
 TIME_AXIS_PADDING: float = 0.05
 # SNR axis range (dB) when the popup is shown; zoom and pan can change it.
-SNR_RANGE_DB: tuple[float, float] = (-25.0, 10.0)
-# Report source -> legend label, in drawing order
+SNR_RANGE_DB: tuple[float, float] = (-30.0, 10.0)
+# Report source -> legend label, in drawing order.  "wspr": WSPR stations
+# this station heard; "wsprlive": stations that heard this station's WSPR
+# transmissions (wspr.live).
 SOURCE_LABELS: dict[str, str] = {
     "wsjt": "WSJT-X",
-    "wspr": "WSPR",
+    "wspr": "I heard",
+    "wsprlive": "spotting me",
     "psk": "PSKR",
     "cluster": "Cluster",
 }
-# WSJT-X reports share one receiver (this station), so only they are joined
-# by a line; they are drawn as circles whatever the mode.
+# WSJT-X reports share one receiver (this station); they are drawn as
+# circles whatever the mode.
 WSJT_SYMBOL: str = "o"
+# Sources whose reports are joined by a line per series: WSJT-X, and the
+# reports of one station spotting this station's WSPR transmissions on one
+# band (WSPR map).
+LINE_SOURCES: frozenset[str] = frozenset({"wsjt", "wsprlive"})
 # PSK Reporter and cluster report symbols by mode; other modes use
 # OTHER_MODE_SYMBOL.
 MODE_SYMBOLS: dict[str, str] = {
@@ -68,6 +80,23 @@ MODE_SYMBOLS: dict[str, str] = {
     "SSB": "star",
 }
 OTHER_MODE_SYMBOL: str = "d"
+# WSPR map report symbols by band (the band takes the place of the mode)
+BAND_SYMBOLS: dict[str, str] = {
+    "160M": "h",
+    "80M": "p",
+    "60M": "t3",
+    "40M": "t2",
+    "30M": "arrow_down",
+    "20M": "s",
+    "17M": "t",
+    "15M": "d",
+    "12M": "star",
+    "10M": "t1",
+    "6M": "o",
+}
+# Sources drawn as open symbols in the station color (WSPR stations this
+# station heard), so they differ from the filled "spotting me" symbols.
+OPEN_SYMBOL_SOURCES: frozenset[str] = frozenset({"wspr"})
 SYMBOL_SIZE_PX: int = 7
 SYMBOL_SIZES_PX: dict[str, int] = {"star": 10}  # symbols that look small at 7 px
 DEFAULT_BACKGROUND: str = "black"
@@ -84,6 +113,11 @@ def _tick_step(span_min: float, max_ticks: int) -> int:
         if span_min / step <= max_ticks:
             return step
     return TICK_STEPS_MIN[-1]
+
+
+def _period_text(minutes: int) -> str:
+    # "45 min", or whole hours from 2 hours on ("24 h").
+    return f"{minutes // 60} h" if minutes >= 120 else f"{minutes} min"
 
 
 def _axis_start(span_min: float) -> int:
@@ -289,7 +323,10 @@ class SnrHistoryPopup(QFrame):
         self._legend.setLabelTextColor(self._foreground)
 
     def show_reports(
-        self, reports: dict[str, list[tuple[float, int, str, str]]], at: QPoint
+        self,
+        reports: dict[str, list[tuple[float, int, str, str]]],
+        at: QPoint,
+        period_minutes: int | None = None,
     ) -> None:
         """Plot the reports of each station and show the popup at a point.
 
@@ -299,13 +336,19 @@ class SnrHistoryPopup(QFrame):
             ``(unix_time, snr, source, mode)`` reports by callsign.  Each
             station is drawn in its own color: its WSJT-X reports as circles
             joined by a line, its PSK Reporter and cluster reports as symbols
-            by mode (:data:`MODE_SYMBOLS`).  Each (station, source) series,
+            by mode (:data:`MODE_SYMBOLS`); stations spotting this station
+            on WSPR are joined by a line per band.  Each (station, source) series,
             and for PSK Reporter and cluster each mode, is named in the
             legend.  Times are shown in minutes relative to now.  For a
             station with WSJT-X reports, those are drawn on top and its
             other reports with :data:`SECONDARY_ALPHA` opacity.
         at : QPoint
             Click point in the parent's coordinates.
+        period_minutes : int or None, optional
+            Period of the reports (e.g. the WSPR map window), shown in the
+            title and spanned by the time axis; None for the
+            :data:`SNR_HISTORY_MINUTES` of :class:`SnrHistory`, with the time
+            axis spanning the reports shown.
         """
         self.plot.clear()  # also removes the legend entries
         now: float = time.time()
@@ -362,17 +405,22 @@ class SnrHistoryPopup(QFrame):
             symbol: str = (
                 WSJT_SYMBOL
                 if wsjt
-                else MODE_SYMBOLS.get(mode.upper(), OTHER_MODE_SYMBOL)
+                else MODE_SYMBOLS.get(
+                    mode.upper(), BAND_SYMBOLS.get(mode.upper(), OTHER_MODE_SYMBOL)
+                )
             )
+            open_symbol: bool = source in OPEN_SYMBOL_SOURCES
             item: pg.PlotDataItem = self.plot.plot(
                 (times - now) / 60.0,
                 [report[1] for report in series],
-                pen=pg.mkPen(color, width=2) if wsjt else None,
+                pen=pg.mkPen(color, width=2) if source in LINE_SOURCES else None,
                 connect=connect,
                 symbol=symbol,
                 symbolSize=SYMBOL_SIZES_PX.get(symbol, SYMBOL_SIZE_PX),
-                symbolBrush=fill,
-                symbolPen=pg.mkPen(outline, width=1),
+                symbolBrush=None if open_symbol else fill,
+                symbolPen=pg.mkPen(fill, width=1.5)
+                if open_symbol
+                else pg.mkPen(outline, width=1),
                 name=(
                     f"{call} {SOURCE_LABELS[source]}"
                     if wsjt
@@ -383,14 +431,17 @@ class SnrHistoryPopup(QFrame):
                 item.setZValue(1)  # above the PSK Reporter and cluster symbols
             earliest = min(earliest, float(times[0]))
         unheard: list[str] = [call for call in reports if call not in heard]
-        title: str = f"SNR reports, last {SNR_HISTORY_MINUTES} min"
+        title: str = (
+            f"SNR reports, last {_period_text(period_minutes or SNR_HISTORY_MINUTES)}"
+        )
         if unheard:
             title += f"; none for: {', '.join(unheard)}"
         self.plot.setTitle(title, color=self._foreground.name(), size="9pt")
         self.plot.setYRange(*SNR_RANGE_DB, padding=0.0)  # also undoes an earlier zoom
-        self.plot.setXRange(
-            -_axis_start((now - earliest) / 60.0), 0.0, padding=TIME_AXIS_PADDING
+        span_min: float = (
+            period_minutes if period_minutes is not None else (now - earliest) / 60.0
         )
+        self.plot.setXRange(-_axis_start(span_min), 0.0, padding=TIME_AXIS_PADDING)
 
         area = self._area_widget.rect()
         x: int = min(at.x() - POPUP_MARGIN_PX, area.width() - self.width() - 2)
