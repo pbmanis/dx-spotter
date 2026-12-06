@@ -2069,3 +2069,107 @@ run (existing aligned-assignment style would churn). One read-only
 FILES CHANGED
   src/appconfig.py, src/main_window.py, src/spot_window.py, src/band_map.py,
   src/dxspotter.py, src/wsjtx_listener.py, claude_edits.txt
+
+=============================================================================
+Claude Code Session Notes — DX Spotter
+=============================================================================
+Date: 2026-12-05 to 2026-12-06
+Model: claude-opus-5-5
+
+Map/table spot persistence, per-band spot retention with save/restore, SNR
+popup improvements, WSPR map mode (wspr.live), station callsign in Settings.
+
+─────────────────────────────────────────────────────────────────────────────
+1. World Map spot persistence and display filter
+─────────────────────────────────────────────────────────────────────────────
+  - Each (call, band)'s last drawable spot is remembered and stays on the map
+    for SPOT_PERSIST_MINUTES = 5 after last heard (grayline_view.py).
+  - The map follows the Spots-table filters (spot_hidden); a filter change
+    redraws it (SpotTable.filter_changed -> refresh_spots) without forgetting
+    remembered spots.
+  - Startup fix after the dock was renamed "World Map": ruff had removed the
+    re-exported make_app_icon import (restored with noqa).
+
+─────────────────────────────────────────────────────────────────────────────
+2. SNR history popup (snr_history.py)
+─────────────────────────────────────────────────────────────────────────────
+  - WSJT-X points most salient; PSKR/cluster symbols at SECONDARY_ALPHA = 0.63
+    when the station also has WSJT-X reports.
+  - Symbols by mode (CW triangle, FT8/4/2 square, SSB star); tighter legend;
+    SNR history kept per (call, band).
+  - Background color setting (Settings > Display, default black; foreground
+    white/black by lightness). AppConfig.snr_plot_background, [ui].
+  - Default SNR range now -30 to +10 dB (SNR_RANGE_DB); still interactive.
+  - Right-click on the DX Call or SNR column of the Spots table shows the
+    same popup (SpotTable.snr_history_requested).
+
+─────────────────────────────────────────────────────────────────────────────
+3. Per-band spot retention, save/restore, Reports tally
+─────────────────────────────────────────────────────────────────────────────
+  - Changing bands no longer clears; each band keeps its spots (table, band
+    map, World Map) until max spot age. Display filter applies on return.
+  - Spots, SNR reports and report tallies saved to spots.json (spot_store.py,
+    next to config.toml) on quit and restored at startup; expiry still applies.
+  - Reports panel: running per-band tally of reports received (not reduced
+    on expiry).
+
+─────────────────────────────────────────────────────────────────────────────
+4. Spot table: per-source storage (bug: calls dropping off)
+─────────────────────────────────────────────────────────────────────────────
+  - SpotTable/BandMap store each (call, band)'s spots per source; the row
+    shows the newest passing spot (select_display_spot), so a newer filtered
+    spot no longer hides a visible row. Expiry is per source.
+  - Src column shows e.g. "W+P+T" when WSJT-X and others pass; SNR column
+    uses the WSJT-X value when WSJT-X passes.
+  - "In QSO" dimming now 75% brightness (_DIM_FACTOR = 0.75, was 0.5) and
+    persists through row refills.
+
+─────────────────────────────────────────────────────────────────────────────
+5. World Map WSPR mode (grayline_view.py, wspr_live.py)
+─────────────────────────────────────────────────────────────────────────────
+  - "Show" dropdown: Log / Spots / WSPR. WSPR queries wspr.live
+    (fetch_map_spots, background thread) for spots where the operator's call
+    is transmitter or receiver, over a "Window" (15 min ... 24 h).
+  - Paths drawn receiver (triangle) -> transmitter (circle), colored by SNR
+    (WSPR_SNR_COLORS, legend); width/sun text use the far station. Log mode's
+    Bands dropdown picks bands; bands outside MAP_BANDS skipped.
+  - "Spotting me" / "I heard" checkboxes (map layers), both on by default.
+  - Refresh and auto refresh re-query (auto at most every 2 min,
+    WSPR_MIN_QUERY_SECONDS). At most MAP_MAX_ROWS = 2000 spots per query.
+  - Command-click plots the clicked stations' WSPR spots over the whole
+    window: series per (station, direction, band), BAND_SYMBOLS, "I heard"
+    open symbols, "spotting me" filled and joined by lines (LINE_SOURCES).
+  - wspr_live.py refactor: shared _checked_call, _slot_time, _query helpers.
+
+─────────────────────────────────────────────────────────────────────────────
+6. Station callsign and PSK Reporter topic
+─────────────────────────────────────────────────────────────────────────────
+  - Settings > Station > "My Callsign" (AppConfig.my_call, [filters]
+    my_call); used when -c is not given (PyInstaller app). Applied
+    immediately on Settings OK (WSJT-X "me" filter, wspr.live poller).
+  - PSK Reporter topic is now band-only: pskr/filter/v2/{band}/#. The old
+    topic put -c in the receiver-country level (verified against the live
+    feed: band/mode/sendercall/receivercall/senderloc/receiverloc/
+    sendercountry/receivercountry), which would match nothing.
+
+─────────────────────────────────────────────────────────────────────────────
+7. Map markers
+─────────────────────────────────────────────────────────────────────────────
+  - End markers more than 60 min from SR/SS are 1.5x larger
+    (FAR_MARKER_FACTOR in find_grayline_qsos.py; marker factor =
+    max(width factor, 1.5)); all map modes.
+
+Verified (headless offscreen): table/map/popup behavior with test spots;
+WSPR mode and popup against live wspr.live data (NC3G: 523 spots/24 h);
+PSK topic against the live MQTT feed; config round-trip of my_call (temp
+path); tests/test_wspr_live.py and test_wspr_heard_merge.py pass. Full app
+not exercised with the WSPR mode or Settings callsign.
+
+Constraints: no files deleted; no git actions; numpy docstrings on public
+functions; ruff format on edited ruff-clean files.
+
+FILES CHANGED
+  src/spot_window.py, src/band_map.py, src/main_window.py, src/dxspotter.py,
+  src/grayline_view.py, src/snr_history.py, src/spot_store.py (new),
+  src/wsjtx_listener.py, src/appconfig.py, src/settings_dialog.py,
+  src/wspr_live.py, src/find_grayline_qsos.py, claude_edits.txt
