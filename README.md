@@ -52,6 +52,11 @@ You can download cty plist from https://www.country-files.com/cty/cty.plist and 
 ./build_app.sh
 
 # History
+
+0.4.2.1 : 2026-12-06.
+
+* try to match timing with selected station when sending a spot to WSJT-X, so we always call on the right cycle with respect to the listening slot of the other station.
+* 
 0.4.1.0 : 2026-12-04.
 
 * Allow SNR histroy plots from table as well as the map. 
