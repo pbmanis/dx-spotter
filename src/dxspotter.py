@@ -12,7 +12,7 @@ import signal
 import sys
 import threading
 import time
-from typing import Callable
+from typing import Callable, ClassVar
 
 from colorama import Fore, Style
 from pyhamtools import LookupLib, Callinfo
@@ -923,6 +923,8 @@ class DXSpotter:
 
         # Prefer the freshest WSJT-X decode — updated every 15 s regardless
         # of the 5-minute display gate, so Reply always has exact fields.
+        # The cached decode is always one the DX station transmitted, so the
+        # Reply below makes WSJT-X set Tx even/1st to the opposite slot.
         latest = self.wsjt_listener.get_latest_decode(call)
         low_confidence = False
         if latest:
@@ -931,6 +933,7 @@ class DXSpotter:
             df = latest["df"]
             delta_t = latest["delta_t"]
             mode = latest["mode"]
+            reply_mode = latest["raw_mode"]
             msg = latest["msg"]
             low_confidence = latest.get("low_confidence", False)
             print(
@@ -938,6 +941,7 @@ class DXSpotter:
                 f"ms={time_ms} df={df} dt={delta_t:.2f}s "
                 f"snr={snr:+d} lc={low_confidence} msg={msg!r}"
             )
+            self._report_tx_slot(call, time_ms, mode)
         else:
             unix_time = spot_data.get("unix_time", 0.0)
             time_ms = int(round((unix_time % 86400) * 1000))
@@ -948,6 +952,7 @@ class DXSpotter:
             df = spot_data.get("freq_offset", 0)
             delta_t = spot_data.get("delta_t", 0.0)
             mode = spot_data.get("md", "FT8").upper()
+            reply_mode = mode
             msg = spot_data.get("msg", "")
             if not msg:
                 loc = spot_data.get("loc", "")
@@ -1009,17 +1014,36 @@ class DXSpotter:
             dx_grid=loc,
             generate_messages=True,
         )
-        # Reply additionally selects the matching row in band activity
-        # (visual feedback); keep it in case it works on this WSJT-X build.
+        # Reply double-clicks the matching band-activity row, which also sets
+        # Tx even/1st from that row's timestamp (no other UDP command can).
         self.wsjt_listener.reply_to_decode(
             time_ms=time_ms,
             snr=snr,
             df=df,
-            mode=mode,
+            mode=reply_mode,
             message=msg,
             delta_t=delta_t,
             low_confidence=low_confidence,
         )
+
+    _TR_PERIOD_S: ClassVar[dict[str, float]] = {"FT8": 15.0, "FT4": 7.5}
+
+    def _report_tx_slot(self, call: str, time_ms: int, mode: str) -> None:
+        # Show which slot WSJT-X should pick after the Reply.  Mirrors
+        # WSJT-X processMessage: Tx first when the decode's whole-second time
+        # is not on an even-period boundary (the DX station sends 2nd/odd).
+        period_s = self._TR_PERIOD_S.get(mode)
+        if period_s is None:
+            return
+        tx_first: bool = math.fmod(time_ms // 1000, 2 * period_s) != 0
+        dx_slot: str = "2nd/odd" if tx_first else "1st/even"
+        our_slot: str = "1st/even" if tx_first else "2nd/odd"
+        message: str = (
+            f"WSJT-X: {call} transmits {dx_slot} — expect Tx even/1st "
+            f"{'ON' if tx_first else 'OFF'} (we transmit {our_slot})"
+        )
+        print(message)
+        self.window.statusBar().showMessage(message, 8000)
 
     def _prompt_wsjt_not_visible(self, spot_data: dict) -> None:
         # Ask the user whether to send a spot that isn't in the WSJT-X decoded list.

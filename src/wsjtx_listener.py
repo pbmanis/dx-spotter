@@ -464,7 +464,11 @@ class WsjtxListener:
         WSJT-X searches its band-activity table for a row whose fields exactly
         match ``(time_ms, snr, delta_t, df, mode, message, low_confidence)``
         and simulates a double-click on that row, setting the DX call, Rx DF,
-        and generating the standard exchange messages.
+        and generating the standard exchange messages.  The double-click also
+        sets **Tx even/1st** from the row's timestamp so that we transmit in
+        the opposite slot to the decoded station; the UDP protocol has no
+        other way to set it.  Any row the station transmitted works; a
+        CQ/QRZ row additionally enables Tx.
 
         Requires **Accept UDP requests** to be enabled in
         WSJT-X Settings → Reporting.  All fields must exactly match the
@@ -480,7 +484,10 @@ class WsjtxListener:
         df : int
             Delta frequency (audio offset) in Hz (from the Decode packet).
         mode : str
-            Mode string (e.g. ``'FT8'``), verbatim from the Decode packet.
+            Mode character verbatim from the Decode packet (e.g. ``'~'`` for
+            FT8, ``'+'`` for FT4).  WSJT-X uses it both as literal text and to
+            choose the ``hhmmss`` time format when searching band activity, so
+            a resolved name such as ``'FT8'`` never matches.
         message : str
             Decoded message text, verbatim from the Decode packet
             (e.g. ``'CQ W1AW FN31'``).
@@ -653,6 +660,8 @@ class WsjtxListener:
             * ``delta_t`` (float) — time delta in seconds.
             * ``df`` (int) — audio frequency offset in Hz.
             * ``mode`` (str) — mode string (e.g. ``'FT8'``).
+            * ``raw_mode`` (str) — mode character verbatim from the Decode
+              packet (e.g. ``'~'`` for FT8); required by :meth:`reply_to_decode`.
             * ``msg`` (str) — verbatim decoded message text.
             * ``low_confidence`` (bool) — low-confidence flag.
 
@@ -780,7 +789,7 @@ class WsjtxListener:
                 # dial_freq=0 (no radio) must not block _latest_decode population.
                 self._latest_decode[dx_call] = {
                     'ms': ms, 'snr': snr, 'delta_t': delta_t,
-                    'df': df, 'mode': mode, 'msg': msg,
+                    'df': df, 'mode': mode, 'raw_mode': raw_mode, 'msg': msg,
                     'low_confidence': low_conf,
                 }
 
