@@ -28,10 +28,14 @@ The project is licensed under the MIT License.
    api/adif_log
    api/appconfig
    api/band_map
+   api/browser_tabs
+   api/call_info_popup
    api/commander_client
    api/dxspotter
+   api/lotw_users
    api/main_window
    api/mqtt_listener
+   api/qrz_lookup
    api/settings_dialog
    api/spot_window
    api/telnet_cluster
@@ -48,7 +52,7 @@ The project is licensed under the MIT License.
 Overview
 --------
 
-Spots are presented in a table format, and a bandmap formt. The program provides several filters to make it easier
+Spots are presented in a table format, and a band map format. The program provides several filters to make it easier
 to identify useful spots, including limiting spots to the current band for the radio in use, different combinations
 of modes, whether stations are calling CQ or are just spotted, whether the spotter is within a specific distance
 of the receiving station, or in specific grid squares, and by spot age (time since last heard or spotted).
@@ -56,15 +60,19 @@ of the receiving station, or in specific grid squares, and by spot age (time sin
 The program can access an ADIF formatted log, or, in MacOS, RumLogNG's current log. Spots are then evaluated
 relative to selected award criterion (currently DXCC and WAS for one band). A tally of reports is available.
 
-The table can be sorted by any column, and is colored according to whether the DX entitiy has been worked or confirmed
-on the current band (or other bands, depending on the award critera). In the table,
+The table can be sorted by any column, and is colored according to whether the DX entity has been worked or confirmed
+on the current band (or other bands, depending on the award criteria). In the table,
 double-clicking on a digital mode spot will send a command to WSJT-X to set up to work the station on that mode.
-Clicking on other spots (CW or SSB) will set the radio to the frequency and mode of the spot to RumLogNG. RumLog implements
-a subset of DX Commander commands, which is the format used by DX Spotter to communicate with the radio.
+Double-clicking on other spots (CW or SSB) will set the radio to the frequency and mode of the spot, through
+DX Lab Commander or rigctld (Hamlib, e.g. the K2K3 Controller). RumLogNG implements a subset of DX Commander
+commands, so it can act as the Commander backend.
 
 The band map shows the spots on a frequency scale, filtered in the same way as the table.
-The band map can also be used to set the radio frequency and mode by clicking on a spot, which tells RumLogNG to
-change the radio settings.
+The band map can also be used to set the radio frequency and mode by double-clicking on a spot.
+
+Right-clicking a callsign shows the station's QRZ.com record and its LoTW status, and a narrow **L** column marks
+stations that have uploaded to LoTW recently. A World Map pane shows the grayline with your log's QSOs, the current
+spots, or your WSPR paths.
 
 The application
 was created because I wanted spots to be partly based on the physical proximity of the receiving station
@@ -79,14 +87,10 @@ an experimental "pair coding" effort to debug the generated code. Some code was 
 The program structure is (hopefully) designed to
 be extensible to other sources of spots through modular components, and to other award criteria.
 
-A settings panel allows the user to select the log sources. For WSJT-X sources,
-the settings for the the UDP server address and port for WSJT-X are avaialble, and
-filters include
-the grid square of the receiving station, a call reshow interval, reporter grid prefixes, and the time
-before a "no-decode" warning is displayed. Rig control settings include the TCP port, a query time out and
-the delay to verify that the command to the radio was successful. The PSK connectiion is currently hard-coded.
-Up to 2 telnet clusters can be configured by host, port and the login (usually the callsign).
-The settings are saved in a TOML file in the user's home directory so that they persist across sessions.
+A Settings dialog (Preferences) sets the log source, your callsign and grid, the WSJT-X UDP address and port,
+the PSK Reporter connection, rig control (DX Lab Commander or rigctld), up to four DX clusters, and the
+databases (country file, FCC database, LoTW user list, QRZ.com login). The settings are saved in a TOML file
+so that they persist across sessions; see :doc:`configuration`.
 
 
 Each incoming spot is:
@@ -125,38 +129,23 @@ that can be used to expand the map to specific subbands, or to reset the zoom to
 Quick start
 -----------
 
-* From the command line:
-
 .. code-block:: bash
 
-   # Install
-   pip install -e .
+   # Clone the repository and install the dependencies
+   git clone https://github.com/yourusername/dx-spotter.git
+   cd dx-spotter
+   uv sync
+   uv run fetch-naturalearth      # map files for the World Map (once)
 
-   # Run (macOS / Linux)
-   dxspotter --call W1XYZ --band 20m --mode FT8
+   # Run using the saved configuration
+   uv run python src/dxspotter.py
 
-   # Run with WSJT-X listener
-   dxspotter --call W1XYZ --band 20m --mode FC --wsjt
+   # Run with options: callsign, band, mode, WSJT-X listener
+   uv run python src/dxspotter.py --call W1XYZ --band 20m --mode FC --wsjt
 
-   # run using a preexisting configuration file:
-   dxspotter
-
-   For MacOS, an app bundle can also be generated, and started from the Applications folder.
+For macOS, an app bundle can also be built (``./build_app.sh``) and started from the Applications folder.
 
 See :doc:`usage` for full installation instructions and command-line options.
-
-* from the local git repository:
-
-   .. code-block:: bash
-
-      # Clone the repository
-      git clone https://github.com/yourusername/dx-spotter.git
-      cd dx-spotter
-      # Install
-      pip install -e .
-      or:
-      uv install -e .
-      python src/dxspotter.py
 
 
 Indices and tables

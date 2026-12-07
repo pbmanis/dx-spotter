@@ -4,15 +4,36 @@ Source Layout
 .. code-block:: text
 
    src/
-     adif_log.py          — ADIF / RumLogNG log parser; award status queries
-     appconfig.py         — TOML config load/save; AppConfig dataclass
-     band_map.py          — Band map widget; spot plotting; click-to-tune
-     commander_client.py  — DX Lab Commander TCP/IP rig control client
-     dxspotter.py         — Main controller; MQTT + WSJT-X wiring; entry point
-     main_window.py       — Qt main window (dock layout, parameter tree, signals)
-     mqtt_listener.py     — PSK Reporter MQTT listener and spot parser
-     settings_dialog.py   — Modal settings dialog (log source, grid, UDP)
-     spot_window.py       — Spot table widget; row coloring; age expiry
-     telnet_cluster.py    — Telnet DX Cluster listener and spot parser
-     version.py           — Version string
-     wsjtx_listener.py    — WSJT-X UDP listener and command sender
+     adif_log.py              — ADIF / RumLogNG log parser; award status queries
+     appconfig.py             — TOML config load/save; AppConfig dataclass
+     band_map.py              — Band map widget; spot plotting; double-click to tune
+     browser_tabs.py          — Open QRZ pages in the chosen browser, reusing a tab
+     call_info_popup.py       — DX Call right-click popup: QRZ record, LoTW status
+     callsign_corrections.py  — Corrections to pyhamtools DXCC lookups; home call
+     commander_client.py      — DX Lab Commander TCP/IP rig control client
+     cty_cache.py             — Cached CTY country file (cty.plist)
+     dxspotter.py             — Main controller; spot sources and wiring; entry point
+     fcc_db.py                — FCC amateur callsign database (locations, licensees)
+     find_grayline_qsos.py    — Logged low-band QSOs made in a grayline opening
+     get_propagation.py       — Grayline propagation analysis (PSK Reporter, wspr.live)
+     grayline_view.py         — World Map pane (log QSOs, spots, WSPR paths)
+     lotw_users.py            — Cached ARRL LoTW user list; last upload dates
+     main_window.py           — Qt main window (docks, parameter tree, menus, signals)
+     mqtt_listener.py         — PSK Reporter MQTT listener and spot parser
+     propagation_gui.py       — Stand-alone grayline propagation GUI
+     qrz_lookup.py            — QRZ.com XML lookups; QRZ password in the keychain
+     rigctld_client.py        — Hamlib rigctld network rig control client
+     settings_dialog.py       — Settings dialog (all tabs)
+     snr_history.py           — Recent SNR reports per station; SNR plot popup
+     spot_store.py            — Save and restore spots, SNR history, report tallies
+     spot_window.py           — Spot table widget; row coloring; age expiry
+     telnet_cluster.py        — Telnet DX cluster client and spot parser
+     version.py               — Version string
+     world_map.py             — Azimuthal-equidistant world map widget
+     wsjtx_listener.py        — WSJT-X UDP listener and command sender
+     wspr_live.py             — wspr.live "who heard me" poller and map query
+     test_rigctld.py          — Manual rigctld test script
+     test_rumlog_cat.py       — Manual RumLogNG network/CAT probe
+     tools/
+       adif_dedup.py          — ADIF duplicate remover (``uv run dedup``)
+       fetch_naturalearth.py  — Natural Earth map download (``uv run fetch-naturalearth``)

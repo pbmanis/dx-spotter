@@ -4,62 +4,70 @@ Installation and Usage
 Requirements
 ------------
 
-* Python 3.13 or later
-* PyQt6
-* pyqtgraph
-* paho-mqtt >= 2.0
-* pyhamtools
-* colorama
+* Python 3.12 or later
+* PyQt6, pyqtgraph, paho-mqtt (2.0 or later), pyhamtools, colorama, keyring
+* For the World Map: the Natural Earth map files (see below)
+
+The dependencies are listed in ``pyproject.toml`` and managed with
+`uv <https://docs.astral.sh/uv/>`_.
 
 Installing
 ----------
 
-Clone the repository and install in editable mode:
+Clone the repository and install the dependencies:
 
 .. code-block:: bash
 
    git clone https://github.com/yourname/dx-spotter.git
    cd dx-spotter
-   pip install -e .
+   uv sync
 
-Or with `uv <https://docs.astral.sh/uv/>`_:
+The World Map uses Natural Earth map files (public domain, about 21 MB),
+which are not kept in the repository.  Download them once with:
 
 .. code-block:: bash
 
-   uv sync
-   uv run dxspotter
+   uv run fetch-naturalearth
 
-The ``dxspotter`` entry point is registered in ``pyproject.toml``.
+The command lists the missing files and asks before downloading.  If the
+files are missing at startup, the World Map pane offers to download them.
 
 Running the application
 -----------------------
 
 .. code-block:: bash
 
-   dxspotter [options]
+   uv run python src/dxspotter.py [options]
 
-The application window opens immediately and begins connecting to the PSK
-Reporter MQTT broker.  Status indicators in the bottom status bar show
-connection state for both PSK Reporter and WSJT-X.
+or, from the ``src`` directory with the environment active:
+
+.. code-block:: bash
+
+   python dxspotter.py [options]
+
+On the first run (no configuration file yet) the Settings dialog opens so
+you can set your log, callsign and grid.  The window then starts receiving
+spots; the status bar shows the state of each connection.
 
 Command-line arguments
 ----------------------
 
-All arguments are optional.  When a value is not provided on the command line,
-the saved configuration is used (see :doc:`configuration`).
+All arguments are optional.  A value given on the command line overrides the
+saved configuration for this session (see :doc:`configuration`).
 
 .. option:: -c CALL, --call CALL
 
-   Your amateur radio callsign (e.g. ``W1XYZ``).  When provided, PSK Reporter
-   spots where *your* call is the sender are shown as **TX** direction (orange
-   label) rather than RX.  Also used as the target for the WSJT-X ``'ME'``
-   decode filter.
+   Your callsign (e.g. ``W1XYZ``), overriding **My Callsign** in Settings.
+   PSK Reporter reports of *your* signal are shown with the receiving station
+   in the DX Call column; the WSJT-X ``me`` decode filter, the WSPR map and
+   wspr.live "heard me" polling use it.  Use ``.`` for ``/`` (e.g.
+   ``W1XYZ.P``).  An invalid callsign stops the program.
 
 .. option:: -b BAND, --band BAND
 
-   Band to monitor.  Choices: ``2m``, ``6m``, ``10m``, ``15m``, ``17m``,
-   ``20m``, ``30m``, ``40m``, ``80m``, ``160m``.  The PSK Reporter MQTT topic
-   is built from this value.
+   Band to show.  Choices: ``2m``, ``6m``, ``10m``, ``15m``, ``17m``,
+   ``20m``, ``30m``, ``40m``, ``80m``, ``160m``.  The **Band** control in the
+   left panel offers more bands, and **All**.
 
 .. option:: -m MODE, --mode MODE
 
@@ -71,8 +79,10 @@ the saved configuration is used (see :doc:`configuration`).
    FT8   FT8 only
    FT4   FT4 only
    FT2   FT2 only
+   FT    FT8 + FT4 + FT2
    CW    CW only
    SSB   SSB only
+   RTTY  RTTY only
    FC    FT8 + FT4 + FT2 + CW (default)
    FCS   FT8 + FT4 + FT2 + CW + SSB
    CS    CW + SSB
@@ -80,27 +90,27 @@ the saved configuration is used (see :doc:`configuration`).
 
 .. option:: -r KM, --range KM
 
-   Maximum distance in km between *your* grid square and the **reporting**
-   station (PSK Reporter only).  Spots from reporters further away than this
-   are discarded.  ``0`` (default) means no range limit.
+   Maximum distance in km from *your* grid to the **reporting** station (the
+   Range column).  ``0`` means no limit.  Spots beyond it are hidden, not
+   discarded, so they reappear when the limit is raised.
 
 .. option:: -t, --terminal
 
-   Print each spot to the terminal in addition to the GUI table.  Useful for
-   debugging or piping to a log file.
+   Also print each spot to the terminal.  Useful for debugging or logging.
 
 .. option:: -W, --wsjt
 
-   Enable the WSJT-X UDP listener.  WSJT-X must be running and configured to
-   send UDP packets to the same address and port (see :doc:`configuration`).
+   Start the WSJT-X UDP listener (overrides ``wsjt_enabled`` in the
+   configuration file).  WSJT-X must send UDP packets to the same address and
+   port (see :doc:`configuration`).
 
-.. option:: --wsjt-filter {CQ,all,me}
+.. option:: -wf {CQ,all,me}, --wsjt-filter {CQ,all,me}
 
    Decode filter for WSJT-X spots:
 
-   * ``CQ`` — show only stations calling CQ (default).
-   * ``all`` — show every decoded callsign.
-   * ``me`` — show only decodes addressed to your callsign (requires ``--call``).
+   * ``CQ`` — only stations calling CQ (default).
+   * ``all`` — every decoded callsign.
+   * ``me`` — only decodes addressed to your callsign.
 
 .. option:: --wsjt-port PORT
 
@@ -108,8 +118,8 @@ the saved configuration is used (see :doc:`configuration`).
 
 .. option:: --cty-plist FILE
 
-   Path to a local CTY plist file for callsign-to-country lookup.  If omitted,
-   pyhamtools downloads the file from the internet on first run.
+   Use this CTY plist file for callsign-to-country lookup instead of the
+   cached copy (see `Country lookup file (CTY)`_).
 
 macOS .app bundle
 -----------------
@@ -118,11 +128,10 @@ A standalone macOS application bundle can be built with PyInstaller:
 
 .. code-block:: bash
 
-   bash build_app.sh
+   ./build_app.sh
 
-The resulting ``DXSpotter.app`` is placed in ``dist/``.  When launched as an
-app bundle, macOS passes a ``-psn_XXXXXXXX`` argument which DX Spotter
-silently strips before argument parsing.
+The application is placed in ``dist/``.  When launched as an app bundle,
+macOS passes a ``-psn_XXXXXXXX`` argument, which DX Spotter ignores.
 
 User interface walkthrough
 --------------------------
@@ -130,172 +139,193 @@ User interface walkthrough
 Window layout
 ~~~~~~~~~~~~~
 
-The main window is divided into two docks:
+**Toolbar (top)**
+   Left: the log summary (log name, number of QSOs, DXCC entities confirmed,
+   via LoTW and paper only).  Right: your callsign and grid, today's sunrise
+   and sunset at your grid (UTC and local time), and the UTC clock.
 
-**Left dock — Settings panel**
-   Contains (top to bottom):
+**Menus**
+   * **File** — **Reload Log** (re-read the log and recolor the spots),
+     **Restart** (clear all spots, SNR history and report counts, and
+     resubscribe to PSK Reporter), **Quit** (saves the configuration and
+     the current spots).
+   * **Preferences…** (⌘, on macOS) — the Settings dialog; see
+     :doc:`configuration`.
+   * **Mode** — **Laptop Mode** shows only the essential columns (DX Call,
+     SNR, Entity, DX Grid, Time, L, Mode, Src, Reporter, QSL) with short
+     times.  Not saved between sessions.
 
-   * **Data Filters** parameter group — Band, Mode, Decode Filter (WSJT-X),
-     Max Range, and Max Spot Age controls.  Changes take effect immediately.
-   * **ADIF Log** parameter group — File picker for the ADIF export file.
-   * **Display** parameter group — Terminal Output toggle.
-   * **Award Criteria** radio group — selects which DXCC award colors the
-     QSL column.  See :doc:`display`.
-   * **Display Filter** radio group — hides/shows rows based on DXCC status.
-   * **Reports** panel — live counts of PSK Reporter spots, WSJT-X spots,
-     and total spots received this session.
-   * **Restart** button — clears the table and re-subscribes to the MQTT topic.
-   * **Settings** button — opens the persistent settings dialog (log source,
-     grid square, UDP address/port).
-   * **Quit** button — saves configuration and closes the application.
+**Left dock — Settings panel** (top to bottom)
+   * **Data Filters** — Band, Mode, Decode Filter (WSJT-X), Max Range (km),
+     Max Spot Age (min), Enable Skimmer Spots.  Changes take effect
+     immediately; hidden spots are kept and reappear when a filter is
+     changed back.  Each band keeps its own spots, so switching bands and
+     back restores them.  The curved yellow arrow resets a control to its
+     default.
+   * **Award Criteria** — which award colors the table; see :doc:`display`.
+   * **Display Filter** — hides rows by entity or award status; see
+     :doc:`display`.
+   * **Reports** — number of reports received on the selected band from PSK
+     Reporter, WSJT-X and each DX cluster, including reports hidden by the
+     filters.  The counts are kept when spots expire and saved on quit.
 
-**Right dock — Spot table**
-   Displays all received spots.  See :doc:`display` for column descriptions
-   and color coding.
+**Right side** (docks that can be moved, resized, tabbed or torn off)
+   * **Spots** — the spot table; see :doc:`display`.
+   * **World Map** — a grayline map with your log's QSOs, the current spots,
+     or your WSPR paths (tabbed with Spots).
+   * **Paper QSL Only** — QSOs confirming DXCC entities that are confirmed
+     by paper QSL only, not LoTW (tabbed with Spots).
+   * **Band Map** — the spots on a frequency scale, below the table; see
+     `Band map`_.
+
+Spots, SNR reports and report counts are saved on quit and restored at the
+next start; spots older than **Max Spot Age** are dropped as usual.
 
 Status bar
 ~~~~~~~~~~
 
-The bottom status bar contains the following fields (left to right):
+Left: **Rig** — rig control state:
 
-* **Left** — log source summary: file name, total QSOs, and confirmed DXCC
-  count (LoTW + paper).
-* **T1 / T2** — telnet DX Cluster connection state for cluster 1 and cluster 2:
+* ``Rig: off`` (gray) — rig control is disabled in Settings.
+* ``Rig: Commander 14.074 MHz`` (green) — the backend answered; the radio's
+  frequency is shown when known.
+* ``Rig: rigctld unreachable (127.0.0.1:4532)`` (red) — no answer from the
+  backend.
 
-  * Green ``T1: connected`` — cluster is connected.
-  * Orange ``T1: connecting…`` — connection in progress or reconnecting.
-  * Grey ``T1: off`` — cluster is disabled in settings.
+Right: **T1 … T4** (DX clusters), **PSKR** (PSK Reporter) and **WSJT-X**.
+Each shows 🌐 when connected, 📡 while connecting and 🚫 when disconnected
+or disabled:
 
-* **PSKR** — PSK Reporter MQTT connection: green ``PSKR: connected`` or
-  grey ``PSKR: connecting…``.
-* **WSJT-X** — WSJT-X listener state (three colors):
-
-  * Green ``WSJT-X: connected`` — heartbeat active and decodes are arriving.
-  * Yellow ``WSJT-X: no decodes`` — heartbeat active but no decode packets
-    received in the last *N* minutes (configurable; see
-    :option:`wsjt_no_spot_mins`).
-  * Red ``WSJT-X: no signal (Xs)`` — no heartbeat received in the last 45 s.
-  * Grey ``WSJT-X: waiting…`` — listener active but no heartbeat received yet.
+* **T1 … T4** — green when connected, orange while connecting or
+  reconnecting, gray when disabled.  Right-click a label for the cluster's
+  address, login, state, login command and the latest lines received.
+* **PSKR** — green when connected and messages are arriving; yellow
+  ("no data") when connected but nothing has arrived for **No-spot warning
+  after** minutes (a stalled feed); gray when disconnected or disabled.
+* **WSJT-X :port** — green when heartbeats and decodes are arriving; yellow
+  when heartbeats arrive but no decodes for **No-decode warning after**
+  minutes (WSJT-X is running but hears nothing); red ("no signal") when no
+  heartbeat for 45 s; gray (📡) until the first heartbeat.
 
 Interacting with spots
 ~~~~~~~~~~~~~~~~~~~~~~
 
-* **Single click** on a row — bolds the row and all other rows for the same
-  callsign; click elsewhere to deselect.
+* **Single click** on a row — bolds the rows of that callsign.  Clicking
+  another callsign moves the selection.
 * **Double click** on a digital (FT8/FT4/FT2) row — if the WSJT-X listener
-  is active:
+  is running:
 
-  1. Sends a Configure + Reply command to WSJT-X to point it at that station.
-  2. If DX Lab Commander is enabled, simultaneously QSYs the radio to the
-     standard FT8/FT4/FT2 dial frequency for the spot's band in ``DATA-U``
-     mode.
+  1. Points WSJT-X at the station (Configure + Reply), which also sets
+     **Tx even/1st** so you transmit in the slot opposite the DX station;
+     the status bar shows the expected slot.
+  2. If rig control is enabled, sets the radio to the standard dial
+     frequency for the band and mode, in ``DATA-U`` (Commander) or
+     ``PKTUSB`` (rigctld) mode.
 
-  If the station is not currently visible in WSJT-X's band-activity window,
-  a confirmation dialog asks whether to send the spot anyway.
+  If WSJT-X has not decoded the station itself (e.g. a PSK Reporter spot),
+  a dialog asks whether to send the spot anyway.
 
-* **Double click** on a CW or SSB row — if DX Lab Commander is enabled, QSYs
-  the radio to the spot's frequency and sets the appropriate mode (``CW``,
-  ``USB``, or ``LSB``).
-* **Right click** on the QSL column cell — opens a context menu showing all
-  confirmed and worked QSOs for that DXCC entity under the active award
-  criterion.
+* **Double click** on a CW or SSB row — if rig control is enabled, sets the
+  radio to the spot's frequency in ``CW``, or ``LSB`` below 10 MHz and
+  ``USB`` above.
+* **Right click** — depends on the column (DX Call: QRZ and LoTW; SNR or
+  Spot Age: SNR plot; Reporter: FCC details; QSL: QSOs in your log); see
+  :doc:`display`.
 
-The same double-click actions apply when clicking a spot line in the
-**Band Map** (see `Band map`_ below).
+The same double-click actions apply to a spot in the **Band Map**.
 
 WSJT-X integration
 -------------------
 
-When ``--wsjt`` is active, DX Spotter:
+When the WSJT-X listener is running (``wsjt_enabled = true`` or
+``--wsjt``), DX Spotter:
 
-1. Joins the WSJT-X multicast group (``224.0.0.1``) so it receives its own
-   independent copy of every UDP packet, even when RUMlogNG, GridTracker, or
-   JTAlert are also bound to the same port.
-2. Sends a Heartbeat (type 0) to WSJT-X every 15 seconds to keep the client
-   registered.
-3. Receives Decode (type 2) packets and forwards CQ spots to the spot table
-   (subject to the decode filter and the 5-minute rate-limiting gate).
-4. Tracks the most recent decode per callsign for use in double-click Reply,
-   regardless of the rate-limiting gate.
-5. On double-click: sends Configure (type 15) to set the DX call and Rx DF,
-   then sends Reply (type 4) to simulate a band-activity double-click.
+1. Joins the UDP multicast group (default ``224.0.0.1``), so it gets its own
+   copy of every packet even when RUMlogNG, GridTracker or JTAlert listen on
+   the same port.
+2. Sends a Heartbeat to WSJT-X every 15 seconds to stay registered.
+3. Adds decodes to the spot table, subject to the decode filter and the
+   **Call Re-show Interval** (default 300 s; a station decoded again within
+   it updates its SNR but does not move to the top of the table).
+4. Keeps the latest decode of each station for double-click, regardless of
+   the re-show interval.
+5. Dims the rows of a station that starts a QSO with someone else, and
+   restores them when it calls CQ again.
+6. Receives WSPR decodes and "heard me" reports forwarded by the K2K3
+   Controller on the same address and port.
 
-WSJT-X must have **Accept UDP requests** enabled in
-Settings → Reporting for double-click reply to work.
+WSJT-X must have **Accept UDP requests** enabled in Settings → Reporting for
+double-click to work.
 
-The WSJT-X status indicator in the status bar uses three colors:
+Rig control
+-----------
 
-* **Green** — heartbeat received and decodes arriving within the last
-  *N* minutes (see :option:`wsjt_no_spot_mins`).
-* **Yellow** — heartbeat received but no decodes recently.  WSJT-X is
-  running and connected but nothing is being heard on the band.
-* **Red** — no heartbeat in the last 45 s; WSJT-X is likely not running
-  or the UDP address/port is misconfigured.
+When rig control is enabled (Settings → Communication), double-clicking a
+spot also sets the radio, through one of two backends:
 
-DX Lab Commander rig control
------------------------------
+* **DX Lab Commander** (TCP port 52002 by default).
+* **rigctld** (Hamlib network rig control, TCP port 4532 by default), for
+  example the K2K3 Controller's CAT/PTT bridge.
 
-When **Commander** is enabled in the Rig Control section of the Settings
-dialog, double-clicking a spot also commands the radio via DX Lab Suite's
-Commander application:
+**Track Band filter from VFO** makes the Band filter follow the radio's
+frequency.  Turn it off if the backend reports a stale or wrong frequency.
 
-* **Digital spots (FT8/FT4/FT2)** — radio is set to the standard dial
-  frequency for the band/mode and switched to ``DATA-U`` (USB digital)
-  mode.
-* **CW spots** — radio is set to the spot frequency in ``CW`` mode.
-* **SSB spots** — radio is set to the spot frequency in ``USB`` or
-  ``LSB`` mode (automatic selection based on whether the frequency is
-  above or below 10 MHz).
+The backend must be running and reachable.  If it is not, a digital spot is
+still sent to WSJT-X, but the radio is not moved.  See :doc:`configuration`
+for the backend settings.
 
-Commander must be running on the same machine (or reachable at the
-configured host/port) for rig control to work.  If Commander is not
-reachable, the double-click still sends the spot to WSJT-X for digital
-modes but the radio is not moved.  See :doc:`configuration` for Commander
-network settings.
+.. _band-map:
 
 Band map
 --------
 
-The band map is displayed in the right portion of the window alongside the
-spot table.  It shows all visible spots for the current band as vertical
-lines on a frequency-vs-SNR plot.
+The band map shows the spots of the current band as vertical lines on a
+frequency-versus-SNR plot.  The band is the Band filter; with **All**, it is
+the radio's band (rig control) or WSJT-X's band.
 
-* **X-axis** — absolute frequency in kHz.
-* **Y-axis** — SNR in dB (positive values extend upward; FT8 values are
-  typically −10 to +10 dB).
-* **Line color** — matches the mode: blue = FT8, light blue = FT4, cyan = FT2,
-  green = CW, magenta = SSB.
-* **Line width** — thin (1 px) for ``n/a`` award status; thick (3 px) when the
-  spot has award value (new, worked, or confirmed).
-* **Label** — callsign printed vertically at the top of each line.
+* **X-axis** — frequency in kHz.  The CW, FT8, FT4, FT2, SSB and RTTY
+  segments of the band are shaded in their mode colors.
+* **Y-axis** — SNR in dB.
+* **Line color** — the mode: blue FT8, medium blue FT4, pale blue FT2, green
+  CW, magenta SSB, orange RTTY, yellow other modes.  A shaded band around
+  each line shows the signal's bandwidth.
+* **Line width** — thin (1 px) for an ``n/a`` award status; thick (3 px)
+  when the spot can count toward the award (new, worked or confirmed).
+* **Label** — the callsign, angled above the line.  Hover over a line for
+  the callsign, frequency, mode, SNR and entity.
+
+The band map uses the same filters, award criterion and spot expiry as the
+table.
 
 Mode zoom buttons
 ~~~~~~~~~~~~~~~~~
 
-Four buttons above the plot control the x-axis zoom:
+Buttons above the plot set the frequency range:
 
-* **All** — restores auto-range to show the full band.
-* **CW** — zooms to the CW sub-band for the current band.
-* **FT** — zooms to the FT8 sub-band (dial frequency ± ~4 kHz for 10 m and 15 m;
-  wider on other bands to include FT4 and FT2 segments).
-* **SSB** — zooms to the SSB segment.  Disabled on WARC bands (30 m, 17 m, 12 m)
-  which have no SSB allocation in the band plan.
+* **All** — the whole band (auto-range).
+* **CW**, **FT8**, **FT4**, **FT2**, **SSB**, **RTTY** — zoom to that mode's
+  segment of the current band.  A button is disabled when the band has no
+  such segment (e.g. SSB on 30 m).
+
+The mouse wheel zooms and the right button pans, as in other pyqtgraph
+plots.
 
 Double-clicking in the band map
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Double-clicking near a spot line fires the same routing logic as double-clicking
-the corresponding row in the spot table: digital spots are sent to WSJT-X and
-(if Commander is enabled) the radio is QSYed; CW/SSB spots QSY via Commander
-only.  A 10-pixel click tolerance is applied so you do not need to hit the line
-exactly.
+Double-clicking near a spot line does the same as double-clicking the
+station's row in the table: digital spots go to WSJT-X (and the radio is
+set, if rig control is enabled); CW and SSB spots set the radio.
 
 Country lookup file (CTY)
 --------------------------
 
 DX Spotter uses pyhamtools to map callsigns to DXCC entities.  pyhamtools
-reads the `CTY country file <https://www.country-files.com/>`_ (``cty.plist``),
-which maps prefixes to countries, CQ zones, ADIF numbers, and grid coordinates.
+reads the `CTY country file <https://www.country-files.com/>`_
+(``cty.plist``), which maps prefixes to countries, CQ zones, ADIF numbers
+and coordinates.  Known errors are corrected afterwards (KG4 with a
+three-letter suffix is the United States, not Guantanamo Bay; the JD1 and 3Y
+splits).
 
 Cache location
 ~~~~~~~~~~~~~~
@@ -304,26 +334,25 @@ The file is cached at::
 
     ~/Library/Application Support/DXSpotter/cty.plist
 
-DX Spotter downloads a fresh copy on first launch and again whenever the cached
-copy is more than 30 days old.
+DX Spotter downloads a fresh copy on first launch and again whenever the
+cached copy is more than 30 days old.
 
 Refreshing manually
 ~~~~~~~~~~~~~~~~~~~
 
-Open **Settings** and click **Refresh CTY…** to download a current copy
-immediately.  The label in the Settings dialog shows the file's current age.
-The callsign lookup engine reloads automatically when the dialog is accepted.
+Open Settings → **Databases** and click **Refresh CTY…** to download a
+current copy.  The label shows the file's age.  The callsign lookup reloads
+when the dialog is accepted.
 
 App bundle (offline use)
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
-The macOS ``.app`` bundle includes a snapshot of ``cty.plist`` current at
-build time.  On the very first launch without internet access this seed is
-copied to the cache location.  Subsequent updates require a network connection
-or a manual **Refresh CTY…**.
+The macOS app bundle includes a copy of ``cty.plist`` from build time.  On
+the first launch without internet access this copy is used.  Later updates
+need a network connection or a manual **Refresh CTY…**.
 
 Command-line override
 ~~~~~~~~~~~~~~~~~~~~~
 
-Pass ``--cty-plist /path/to/cty.plist`` to use a specific file instead of the
-cache.  See :option:`--cty-plist`.
+Pass ``--cty-plist /path/to/cty.plist`` to use a specific file instead of
+the cache.  See :option:`--cty-plist`.
