@@ -14,6 +14,7 @@ background threads can safely call into the UI via the signal/slot mechanism.
 """
 
 import argparse
+import threading
 from datetime import UTC, datetime, timedelta
 
 from PyQt6.QtCore import QPoint, Qt, QTimer, pyqtBoundSignal, pyqtSignal
@@ -39,12 +40,14 @@ from pyqtgraph.dockarea import Dock, DockArea
 from pyqtgraph.parametertree import Parameter, ParameterTree
 
 from band_map import BandMap
+from call_info_popup import CallInfoPopup
 from get_propagation import (
     SUN_EVENT_WINDOW_MINUTES,
     maidenhead_to_latlon,
     sun_event_offset_text,
     sun_times,
 )
+from qrz_lookup import QrzClient, QrzResult
 from snr_history import SnrHistory, SnrHistoryPopup
 from spot_window import DataFilter, SpotTable, make_app_icon  # noqa: F401 (re-exported)
 from version import __version__
@@ -87,7 +90,7 @@ _DEFAULT_CRITERION = "mixed"
 # Display filter: controls which rows are visible in the spot table
 _DISPLAY_FILTERS: list[tuple[str, str]] = [
     ("all", "All"),
-    ("us_canada", "US, AK, HI, VE)"),
+    ("us_canada", "US, AK, HI, VE"),
     ("dxcc_only", "DXCC only  (no mainland US)"),
     ("unconfirmed", "Unconfirmed or New"),
 ]
@@ -158,6 +161,7 @@ class MainWindow(QMainWindow):
     settings_requested = pyqtSignal()  # Preferences → DXSpotter
     reload_log_requested = pyqtSignal()  # File → Reload Log → DXSpotter
     telnet_info_requested = pyqtSignal(int)  # right-click T1-T4 label → DXSpotter
+    _qrz_result_ready = pyqtSignal(object)  # QRZ lookup thread → call info popup
 
     def __init__(
         self,
@@ -361,10 +365,16 @@ class MainWindow(QMainWindow):
         self._spot_band: str | None = None  # band of the data filter; None = all
         self.snr_report.connect(self._on_snr_report)
         self._spot_table.spot_activated.connect(self.spot_activated)
-        # SNR history plot for a right-click on a DX Call or SNR cell; over the
-        # whole window, so a short spot table dock does not clip it
+        # SNR history plot for a right-click on an SNR or Spot Age cell; over
+        # the whole window, so a short spot table dock does not clip it
         self._table_snr_popup = SnrHistoryPopup(self)
         self._spot_table.snr_history_requested.connect(self._on_snr_history_requested)
+        # QRZ record and LoTW status for a right-click on a DX Call cell
+        self._call_info_popup = CallInfoPopup(self)
+        self._spot_table.call_info_requested.connect(self._on_call_info_requested)
+        self._qrz_client: QrzClient | None = None  # None: no QRZ login set
+        self._lotw_cutoff_days: int = 365
+        self._qrz_result_ready.connect(self._on_qrz_result)
         if initial_display_filter != "all":
             self._spot_table.set_display_filter(initial_display_filter)
 
@@ -672,6 +682,79 @@ class MainWindow(QMainWindow):
             :meth:`~snr_history.SnrHistoryPopup.set_background`.
         """
         self._table_snr_popup.set_background(color)
+
+    def set_qrz_login(self, username: str, password: str) -> None:
+        """Set the QRZ.com login used by the DX Call right-click popup.
+
+        Parameters
+        ----------
+        username : str
+            QRZ.com username; with *password* empty, QRZ lookups are off.
+        password : str
+            QRZ.com password.
+        """
+        self._qrz_client = (
+            QrzClient(username, password) if username and password else None
+        )
+
+    def set_qrz_browser(self, browser: str) -> None:
+        """Set the browser the call info popup opens QRZ pages in.
+
+        Parameters
+        ----------
+        browser : str
+            Browser key from :func:`browser_tabs.browser_choices`.
+        """
+        self._call_info_popup.set_browser(browser)
+
+    def set_lotw_cutoff_days(self, days: int) -> None:
+        """Set the LoTW upload cutoff for the "L" column and the call info popup.
+
+        Parameters
+        ----------
+        days : int
+            Uploads older than this many days do not count; ``0`` accepts
+            any upload.
+        """
+        self._lotw_cutoff_days = days
+        self._spot_table.set_lotw_cutoff(days)
+
+    def set_time_column_hidden(self, hidden: bool) -> None:
+        """Hide or show the spot table's Time column (Spot Age stays).
+
+        Parameters
+        ----------
+        hidden : bool
+            ``True`` hides the Time column.
+        """
+        self._spot_table.set_time_column_hidden(hidden)
+
+    def refresh_lotw(self) -> None:
+        """Recompute the spot table's "L" column after the LoTW list is (re)loaded."""
+        self._spot_table.refresh_lotw()
+
+    def _on_call_info_requested(self, call: str, global_pos: QPoint) -> None:
+        # Show the call's LoTW status at once, and start a QRZ lookup in a
+        # background thread; its result comes back through _qrz_result_ready.
+        client: QrzClient | None = self._qrz_client
+        message: str = (
+            "Looking up on QRZ…"
+            if client is not None
+            else "QRZ: no login set (Settings → Databases)"
+        )
+        self._call_info_popup.show_call(
+            call, self.mapFromGlobal(global_pos), self._lotw_cutoff_days, message
+        )
+        if client is not None:
+            threading.Thread(
+                target=lambda: self._qrz_result_ready.emit(client.lookup(call)),
+                daemon=True,
+                name="qrz-lookup",
+            ).start()
+
+    def _on_qrz_result(self, result: QrzResult) -> None:
+        # Main thread: show a finished QRZ lookup in the popup.
+        self._call_info_popup.show_qrz_result(result, self._station_grid)
 
     def snr_history(self, call: str) -> list[tuple[float, int, str, str]]:
         """Return a callsign's recent SNR reports (WSJT-X, PSK Reporter, cluster) on the selected band.

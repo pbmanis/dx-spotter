@@ -9,8 +9,9 @@ Module-level constants
 ----------------------
 COLUMNS : list[str]
     Ordered list of column header strings for the spot table.
-SPOT_AGE_COL, QSL_COL, CALL_COL, DX_GRID_COL : int
-    Pre-computed column indices for the Age, QSL, DX Call, and DX Grid columns.
+SPOT_AGE_COL, QSL_COL, CALL_COL, DX_GRID_COL, LOTW_COL : int
+    Pre-computed column indices for the Age, QSL, DX Call, DX Grid, and LoTW
+    ("L") columns.
 AWARD_COLORS : dict[str, tuple[str, str]]
     Maps award status → ``(background_hex, foreground_hex)`` color pairs.
 _US_CANADA_AK_HI_DXCC : frozenset[int]
@@ -39,13 +40,14 @@ from PyQt6.QtCore import QPoint, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QFontDatabase, QIcon, QPixmap
 
 import fcc_db
+import lotw_users
 from wsjtx_listener import NOT_GRIDS
 
 if TYPE_CHECKING:
     from adif_log import ADIFLog
 
 
-COLUMNS = ["DX Call", "SNR", "Entity", "DX Grid", "Time", "Spot Age",
+COLUMNS = ["DX Call", "SNR", "Entity", "DX Grid", "Time", "L", "Spot Age",
            "dHz", "Dist", "Mode", "Band", "Src", "Reporter", "Rptr Grid",
            "Range", "QSL"]
 
@@ -65,6 +67,7 @@ REPORTER_COL = COLUMNS.index("Reporter")
 RPTR_GRID_COL = COLUMNS.index("Rptr Grid")
 TIME_COL     = COLUMNS.index("Time")
 SNR_COL      = COLUMNS.index("SNR")
+LOTW_COL     = COLUMNS.index("L")
 
 # Separate role for the spot-action dict on CALL_COL (avoids collision with
 # the dxcc/band/mode dict stored in UserRole on the same cell).
@@ -84,7 +87,8 @@ _SOURCE_ORDER: tuple[str, ...] = (
 
 # Columns visible in Laptop Mode.
 _LAPTOP_COLS: frozenset[str] = frozenset(
-    {"DX Call", "SNR", "Entity", "DX Grid", "Time", "Mode", "Src", "Reporter", "QSL"}
+    {"DX Call", "SNR", "Entity", "DX Grid", "Time", "L", "Mode", "Src", "Reporter",
+     "QSL"}
 )
 
 # 3-state award color scheme
@@ -123,7 +127,7 @@ def make_app_icon() -> QIcon:
     each as a separate pixmap.  Qt builds a multi-representation ``NSImage``
     from these, macOS picks the representation closest to the current dock
     tile size, and the icon appears the same apparent size as every other
-    dock icon — identical behaviour to a bundle ``.icns`` file.
+    dock icon — identical behavior to a bundle ``.icns`` file.
 
     Returns
     -------
@@ -429,9 +433,10 @@ class SpotTable(QWidget):
 
     Spots arrive via :meth:`add_spot` (called from the Qt main thread through
     the :attr:`~main_window.MainWindow.new_spot` signal) and are buffered in
-    ``_pending_spots``.  A 250 ms :class:`~PyQt6.QtCore.QTimer` flushes the
-    buffer in batch, deduplicating by callsign so only the most recent spot
-    per call is kept.
+    ``_pending_spots``.  A 1 s :class:`~PyQt6.QtCore.QTimer` flushes the
+    buffer in batch, keeping the most recent spot of each source for each
+    (call, band); one row per (call, band) shows the newest spot that passes
+    the filters (:func:`select_display_spot`).
 
     A separate 15 s timer updates the Age column and removes rows that have
     exceeded ``_max_age_secs``.
@@ -450,14 +455,19 @@ class SpotTable(QWidget):
         Emitted after the rows are re-filtered for a new display filter, data
         filter or award criterion (see :meth:`spot_is_hidden`).
     snr_history_requested : pyqtSignal(str, str, QPoint)
-        Emitted with ``(call, band, global_pos)`` on a right-click on a DX
-        Call or SNR cell, to plot the row's SNR history at that point.
+        Emitted with ``(call, band, global_pos)`` on a right-click on an SNR
+        or Spot Age cell, to plot the row's SNR history at that point.
+    call_info_requested : pyqtSignal(str, QPoint)
+        Emitted with ``(call, global_pos)`` on a right-click on a DX Call
+        cell, to show the call's QRZ record and LoTW status at that point.
     """
 
     spot_activated = pyqtSignal(dict)        # double-click on a row → DXSpotter
     filter_changed = pyqtSignal()            # rows re-filtered → grayline map
-    # right-click on DX Call / SNR → SNR history plot (call, band, global pos)
+    # right-click on SNR / Spot Age → SNR history plot (call, band, global pos)
     snr_history_requested = pyqtSignal(str, str, QPoint)
+    # right-click on DX Call → QRZ / LoTW popup (call, global pos)
+    call_info_requested = pyqtSignal(str, QPoint)
 
     _MODE_SORT: dict[str, int] = {"CW": 0, "SSB": 1, "FT4": 2, "FT8": 3, "FT2": 4}
 
@@ -479,6 +489,10 @@ class SpotTable(QWidget):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.table.verticalHeader().setVisible(False)  # type: ignore[union-attr]
         self.table.horizontalHeader().setStretchLastSection(True)  # type: ignore[union-attr]
+        lotw_header = self.table.horizontalHeaderItem(LOTW_COL)
+        if lotw_header is not None:
+            lotw_header.setToolTip("L = LoTW user with an upload within the cutoff "
+                                   "(Settings → Databases)")
 
         fixed_font = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
         fixed_font.setPointSize(12)
@@ -527,6 +541,8 @@ class SpotTable(QWidget):
         self._selected_call: str = ''
         self._max_age_secs: int = 30 * 60  # 0 = no expiry
         self._laptop_mode: bool = False
+        self._time_hidden: bool = False
+        self._lotw_cutoff_days: int = 365  # 0 = any LoTW upload
         self._data_filter: DataFilter = DataFilter()
 
     # -- public interface -----------------------------------------------------
@@ -537,7 +553,7 @@ class SpotTable(QWidget):
         This method is called from the Qt main thread via the
         :attr:`~main_window.MainWindow.new_spot` signal.  The spot is not
         inserted into the table immediately; it is appended to
-        ``_pending_spots`` and processed by :meth:`_flush_pending` every 250 ms.
+        ``_pending_spots`` and processed by :meth:`_flush_pending` every second.
 
         Parameters
         ----------
@@ -797,13 +813,60 @@ class SpotTable(QWidget):
             restores all columns and full timestamps.
         """
         self._laptop_mode = enabled
-        for i, name in enumerate(COLUMNS):
-            self.table.setColumnHidden(i, enabled and name not in _LAPTOP_COLS)
         for r in range(self.table.rowCount()):
             item = self.table.item(r, TIME_COL)
             if item is not None:
                 full_ts: str = item.data(Qt.ItemDataRole.UserRole) or item.text()
                 item.setText(full_ts[-8:] if enabled else full_ts)
+        self._apply_column_visibility()
+
+    def set_time_column_hidden(self, hidden: bool) -> None:
+        """Hide or show the Time column (the Spot Age column stays).
+
+        Parameters
+        ----------
+        hidden : bool
+            When ``True``, the Time column is hidden, also in laptop mode.
+        """
+        self._time_hidden = hidden
+        self._apply_column_visibility()
+
+    def set_lotw_cutoff(self, days: int) -> None:
+        """Set the LoTW upload cutoff for the "L" column and refresh the column.
+
+        Parameters
+        ----------
+        days : int
+            A row shows "L" when its call uploaded to LoTW within this many
+            days; ``0`` accepts any upload.
+        """
+        self._lotw_cutoff_days = days
+        self.refresh_lotw()
+
+    def refresh_lotw(self) -> None:
+        """Recompute the "L" (LoTW user) column of every row.
+
+        Call after the LoTW user list has been (re)loaded; see
+        :func:`lotw_users.load_lotw_users`.
+        """
+        for row in range(self.table.rowCount()):
+            call_item = self.table.item(row, CALL_COL)
+            lotw_item = self.table.item(row, LOTW_COL)
+            if call_item is not None and lotw_item is not None:
+                lotw_item.setText(self._lotw_text(call_item.text()))
+
+    def _lotw_text(self, call: str) -> str:
+        # "L" for a LoTW user with an upload within the cutoff, else empty.
+        return "L" if lotw_users.uploaded_within(call, self._lotw_cutoff_days) else ""
+
+    def _apply_column_visibility(self) -> None:
+        # Hide the columns not shown in laptop mode, and the Time column when
+        # the "hide Time column" setting is on.
+        for i, name in enumerate(COLUMNS):
+            hidden: bool = (self._laptop_mode and name not in _LAPTOP_COLS) or (
+                self._time_hidden and i == TIME_COL
+            )
+            self.table.setColumnHidden(i, hidden)
         self.table.resizeColumnsToContents()
 
     def _apply_display_filter(self) -> None:
@@ -1001,6 +1064,7 @@ class SpotTable(QWidget):
             country_display,                                                 # Entity
             spot['loc'][:6],                                                 # DX Grid
             ts[-8:] if self._laptop_mode else ts,                           # Time
+            self._lotw_text(call),                                           # L (LoTW)
             _format_age(int(time.time() - spot['unix_time'])),              # Spot Age
             str(spot['freq_offset']),                                        # dHz
             str(spot['distance']),                                           # Dist
@@ -1226,8 +1290,8 @@ class SpotTable(QWidget):
 
         col = item.column()
 
-        # ── DX Call / SNR columns: SNR history plot of the row's call and band ─
-        if col in (CALL_COL, SNR_COL):
+        # ── SNR / Spot Age columns: SNR history plot of the row's call and band
+        if col in (SNR_COL, SPOT_AGE_COL):
             call_item = self.table.item(item.row(), CALL_COL)
             info = call_item.data(Qt.ItemDataRole.UserRole) if call_item else None
             if isinstance(info, dict):
@@ -1235,6 +1299,13 @@ class SpotTable(QWidget):
                     call_item.text(), info.get('band', ''),
                     self.table.viewport().mapToGlobal(pos),
                 )
+            return
+
+        # ── DX Call column: QRZ record and LoTW status ───────────────────────
+        if col == CALL_COL:
+            self.call_info_requested.emit(
+                item.text(), self.table.viewport().mapToGlobal(pos)
+            )
             return
 
         # ── Reporter column: FCC licensee lookup ──────────────────────────────

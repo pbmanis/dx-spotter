@@ -53,9 +53,16 @@ You can download cty plist from https://www.country-files.com/cty/cty.plist and 
 
 # History
 
+0.4.3.0 : 2026-12-07.
+
+* Add popup for QRZ info (right click call). QRZ login information in Settings.
+* Add LOTW flag, and make "Time" column optional (in Preferences/Settings)
+* Change SNR/time plot so that it appears on right-click from SNR or Spot Age columns (previously was from call and SNR column).
+* Updated the documentation.
+
 0.4.2.1 : 2026-12-06.
 
-* try to match timing with selected station when sending a spot to WSJT-X, so we always call on the right cycle with respect to the listening slot of the other station.
+* Try to match timing with selected station when sending a spot to WSJT-X, so we always call on the right cycle with respect to the listening slot of the other station.
 * 
 0.4.1.0 : 2026-12-04.
 

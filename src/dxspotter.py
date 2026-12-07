@@ -28,8 +28,10 @@ from commander_client import CommanderClient, is_available as commander_availabl
 import cty_cache
 import fcc_db
 from grayline_view import GraylineView, MapFilesPlaceholder, offer_map_download
+import lotw_users
 from main_window import MainWindow, make_app_icon
 from mqtt_listener import MqttListener
+from qrz_lookup import load_qrz_password, save_qrz_password
 from rigctld_client import RigctldClient, is_available as rigctld_available
 from settings_dialog import SettingsDialog
 from spot_store import load_spot_data, save_spot_data
@@ -68,20 +70,21 @@ class DXSpotter:
     """Top-level application controller for DX Spotter.
 
     Owns the MQTT client (PSK Reporter), an optional :class:`~wsjtx_listener.WsjtxListener`
-    (WSJT-X UDP), two telnet cluster connections, the :class:`~main_window.MainWindow` Qt window, and the loaded
+    (WSJT-X UDP), up to four telnet cluster connections, the :class:`~main_window.MainWindow` Qt window, and the loaded
     :class:`~adif_log.ADIFLog`.  Coordinates data flow between all components:
 
-    * Incoming PSK Reporter MQTT messages are decoded in :meth:`on_message` and
+    * Incoming PSK Reporter MQTT messages are decoded in :meth:`_on_psk_spot` and
       forwarded to the spot table via :attr:`~main_window.MainWindow.new_spot`.
     * Incoming WSJT-X decodes arrive on a background thread via
       :meth:`_on_wsjt_spot` and are forwarded to the same signal.
     * Settings changes from the GUI are applied live in :meth:`_apply_settings`.
-    * Double-clicks on the spot table trigger :meth:`_on_spot_activated`, depending
+    * Double-clicks on the spot table trigger :meth:`_on_spot_activated`; depending
       on the mode, these are sent to:
-        - FT8/FT4/FT2: sends a Reply / Configure message back to WSJT-X.
-        - CW, SSB: sends a command to the active rig-control backend
-          (DX Lab Commander or rigctld — see :attr:`~appconfig.AppConfig.rig_backend`)
-          to set the radio frequency and mode.
+
+      - FT8/FT4/FT2: sends a Reply / Configure message back to WSJT-X.
+      - CW, SSB: sends a command to the active rig-control backend
+        (DX Lab Commander or rigctld — see :attr:`~appconfig.AppConfig.rig_backend`)
+        to set the radio frequency and mode.
 
     Attributes
     ----------
@@ -164,6 +167,9 @@ class DXSpotter:
         self._rig_status_message: str = ""  # QSY diagnostics; written by worker threads
         self._fcc_build_thread: threading.Thread | None = None
         self._fcc_status_message: str = ""  # written by worker, read by timer tick
+        self._lotw_load_thread: threading.Thread | None = None
+        self._lotw_status_message: str = ""  # written by worker, read by timer tick
+        self._lotw_loaded: bool = False  # set by worker; timer tick refreshes "L" column
 
     # -- radio control --------------------------------------------------------
 
@@ -1578,6 +1584,10 @@ class DXSpotter:
         self.window.telnet_info_requested.connect(self._show_telnet_info)
         self.window.restyle_spots(self.adif_log, self._criterion)
         self.window.set_snr_plot_background(cfg.snr_plot_background)
+        self.window.set_time_column_hidden(cfg.hide_time_column)
+        self.window.set_lotw_cutoff_days(cfg.lotw_cutoff_days)
+        self.window.set_qrz_login(cfg.qrz_username, load_qrz_password(cfg.qrz_username))
+        self.window.set_qrz_browser(cfg.qrz_browser)
         self.window.set_max_spot_age(cfg.max_spot_age)
         self._push_data_filter()
         # Spots, SNR reports and report tallies saved at the last quit
@@ -1598,6 +1608,7 @@ class DXSpotter:
             placeholder.map_files_ready.connect(self._build_grayline_view)
             self.window.set_grayline_view(placeholder)
         self.window.show()
+        self._start_lotw_load()
 
         if _first_run:
             QTimer.singleShot(0, self._open_settings)
@@ -1627,6 +1638,12 @@ class DXSpotter:
             if self._fcc_status_message:
                 self.window.statusBar().showMessage(self._fcc_status_message, 6000)
                 self._fcc_status_message = ""
+            if self._lotw_loaded:
+                self._lotw_loaded = False
+                self.window.refresh_lotw()
+            if self._lotw_status_message:
+                self.window.statusBar().showMessage(self._lotw_status_message, 6000)
+                self._lotw_status_message = ""
 
         self._count_timer.timeout.connect(_tick)
         self._count_timer.start(250)
@@ -1795,7 +1812,7 @@ class DXSpotter:
         print(f"Config saved to {config_path()}")
 
     def _reload_log(self) -> None:
-        """Re-parse the current log source and refresh all spot colours."""
+        """Re-parse the current log source and refresh all spot colors."""
         if self.window is None:
             return
         cfg = self._config
@@ -1847,6 +1864,30 @@ class DXSpotter:
             self._fcc_status_message = f"FCC database updated: {count:,} callsigns."
         except Exception as exc:
             self._fcc_status_message = f"FCC database update failed: {exc}"
+
+    def _start_lotw_load(self, force_download: bool = False) -> None:
+        # Start loading the LoTW user list in the background (downloading it
+        # if stale or forced) unless a load is already running.
+        if self._lotw_load_thread is not None and self._lotw_load_thread.is_alive():
+            return
+        self._lotw_load_thread = threading.Thread(
+            target=self._lotw_load_worker,
+            args=(force_download,),
+            daemon=True,
+            name="lotw-load",
+        )
+        self._lotw_load_thread.start()
+
+    def _lotw_load_worker(self, force_download: bool) -> None:
+        # Run in a daemon thread; sets _lotw_loaded and _lotw_status_message
+        # for the timer tick (GIL-safe).
+        try:
+            count = lotw_users.load_lotw_users(force_download)
+            self._lotw_status_message = f"LoTW user list loaded: {count:,} callsigns."
+            self._lotw_loaded = True
+        except Exception as exc:
+            self._lotw_status_message = f"LoTW user list load failed: {exc}"
+        print(self._lotw_status_message)
 
     def _open_settings(self) -> None:
         """Open the Settings dialog; apply changes immediately where possible."""
@@ -1905,9 +1946,17 @@ class DXSpotter:
             pskr_no_spot_mins=cfg.pskr_no_spot_mins,
             cty_path=str(cty_cache.cty_plist_path()),
             snr_plot_background=cfg.snr_plot_background,
+            hide_time_column=cfg.hide_time_column,
+            qrz_username=cfg.qrz_username,
+            qrz_password=load_qrz_password(cfg.qrz_username),
+            lotw_cutoff_days=cfg.lotw_cutoff_days,
+            qrz_browser=cfg.qrz_browser,
             parent=self.window,
         )
         dlg.fcc_update_requested.connect(self._start_fcc_update)
+        dlg.lotw_update_requested.connect(
+            lambda: self._start_lotw_load(force_download=True)
+        )
         if dlg.exec() != SettingsDialog.DialogCode.Accepted:
             return
 
@@ -1934,6 +1983,19 @@ class DXSpotter:
         self.window.set_snr_plot_background(cfg.snr_plot_background)
         if self._grayline_view is not None:
             self._grayline_view.set_snr_plot_background(cfg.snr_plot_background)
+        cfg.hide_time_column = dlg.hide_time_column
+        self.window.set_time_column_hidden(cfg.hide_time_column)
+        cfg.lotw_cutoff_days = dlg.lotw_cutoff_days
+        self.window.set_lotw_cutoff_days(cfg.lotw_cutoff_days)
+        # QRZ password: keychain only; drop the old username's entry on a change
+        if dlg.qrz_username != cfg.qrz_username:
+            save_qrz_password(cfg.qrz_username, "")
+        if dlg.qrz_password != load_qrz_password(dlg.qrz_username):
+            save_qrz_password(dlg.qrz_username, dlg.qrz_password)
+        cfg.qrz_username = dlg.qrz_username
+        self.window.set_qrz_login(cfg.qrz_username, dlg.qrz_password)
+        cfg.qrz_browser = dlg.qrz_browser
+        self.window.set_qrz_browser(cfg.qrz_browser)
         cfg.rx_grid_prefixes = dlg.rx_grid_prefixes
         cfg.wsjt_reshow_secs = dlg.wsjt_reshow_secs
         cfg.wsjt_no_spot_mins = dlg.wsjt_no_spot_mins

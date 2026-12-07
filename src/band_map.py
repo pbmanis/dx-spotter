@@ -289,6 +289,10 @@ _PLOT_TOP: float = 30.0
 # matches spot_window._MAINLAND_US_DXCC.
 _MAINLAND_US_DXCC: int = 291
 
+# DXCC entity numbers shown by the 'us_canada' filter (Canada, Alaska,
+# Hawaii, mainland US) — matches spot_window._US_CANADA_AK_HI_DXCC.
+_US_CANADA_AK_HI_DXCC: frozenset[int] = frozenset({1, 6, 110, 291})
+
 
 class BandMap(QWidget):
     """Frequency-vs-SNR bandmap for the current band.
@@ -680,6 +684,8 @@ class BandMap(QWidget):
         band = spot.get("b", "")
         mode = spot.get("md", "")
         call = spot.get("call", "")
+        if self._display_filter == "us_canada":
+            return dxcc in _US_CANADA_AK_HI_DXCC
         if self._display_filter == "dxcc_only":
             return dxcc != _MAINLAND_US_DXCC
         if self._display_filter == "unconfirmed":

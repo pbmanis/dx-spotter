@@ -2173,3 +2173,312 @@ FILES CHANGED
   src/grayline_view.py, src/snr_history.py, src/spot_store.py (new),
   src/wsjtx_listener.py, src/appconfig.py, src/settings_dialog.py,
   src/wspr_live.py, src/find_grayline_qsos.py, claude_edits.txt
+
+
+=============================================================================
+Claude Code Session Notes — DX Spotter
+=============================================================================
+Date: 2026-12-06 to 2026-12-07
+Model: claude-opus-5-5
+
+Sending a spot to WSJT-X now sets Tx even/1st so we transmit in the slot
+opposite the DX station.
+
+─────────────────────────────────────────────────────────────────────────────
+1. Tx even/1st from the DX station's time slot (bug: Reply never matched)
+─────────────────────────────────────────────────────────────────────────────
+  - The WSJT-X UDP protocol has no field for Tx even/1st (checked against
+    NetworkMessage.hpp: Configure, Status and the other In messages lack it).
+    The only network path is Reply (type 4): WSJT-X handles it as a
+    double-click on the matching band-activity row, and processMessage sets
+    Tx even/1st from that row's timestamp (fmod(seconds, 2*TRperiod) != 0).
+    Any row the station transmitted works; a CQ/QRZ row also enables Tx.
+  - The cached latest decode per call is always one the DX station sent, so
+    it already gives their slot; no further look-back is needed.
+  - Bug: the Reply sent the resolved mode ('FT8') instead of the Decode
+    packet's mode character ('~' for FT8, '+' for FT4). WSJT-X uses that
+    character as literal text and to choose the hhmmss time format when it
+    searches band activity, so the Reply never matched and Tx even/1st was
+    never set.
+  - wsjtx_listener.py: _latest_decode now also stores 'raw_mode' (verbatim);
+    reply_to_decode / get_latest_decode docstrings updated.
+  - dxspotter.py: _send_to_wsjt sends raw_mode in the Reply; new
+    _report_tx_slot shows the expected slot in the status bar and terminal,
+    e.g. "WSJT-X: K1ABC transmits 1st/even — expect Tx even/1st OFF (we
+    transmit 2nd/odd)". _TR_PERIOD_S covers FT8 (15 s) and FT4 (7.5 s);
+    FT2 shows no message (period unknown) but WSJT-X still sets the slot.
+  - Accepted limits: no change when the call is not in band activity (PSK
+    spot sent anyway, or band activity cleared); WSJT-X overrides the slot
+    in Fox/Hound mode.
+
+Verified: ruff clean on changed lines; slot arithmetic checked for FT8/FT4
+slot times; pytest 117 passed, 1 failed (test_telnet_cluster.py::
+test_snr_absent_defaults_to_zero, unrelated code; expects 0 where missing
+SNR may now be NaN). Not yet exercised with WSJT-X running.
+
+Constraints: no files deleted; no git actions; numpy docstrings on public
+functions.
+
+FILES CHANGED
+  src/wsjtx_listener.py, src/dxspotter.py, Claude_edits.txt
+
+
+=============================================================================
+Claude Code Session Notes — DX Spotter
+=============================================================================
+Date: 2026-12-07
+Model: claude-opus-5-5
+
+QRZ.com lookup popup on DX Call, LoTW user list with "L" column and cutoff,
+SNR graph moved to Spot Age (and SNR), option to hide the Time column.
+
+─────────────────────────────────────────────────────────────────────────────
+1. Right-click routing (spot_window.py)
+─────────────────────────────────────────────────────────────────────────────
+  - SNR and Spot Age cells: SNR history popup (was DX Call and SNR).
+  - DX Call cell: new SpotTable.call_info_requested(call, global_pos) ->
+    QRZ / LoTW popup.
+
+─────────────────────────────────────────────────────────────────────────────
+2. QRZ lookup (qrz_lookup.py new, call_info_popup.py new, main_window.py)
+─────────────────────────────────────────────────────────────────────────────
+  - QrzClient: QRZ XML service via urllib + ElementTree; session key, logs
+    in again when it expires; subscriber detected from SubExp
+    ("non-subscriber" = free account, limited fields); per-call cache of
+    found/not-found (errors not cached); a call with "/" not found falls
+    back to its home call. Lock serializes lookups.
+  - Lookup runs in a daemon thread; result returns to the main thread via
+    MainWindow._qrz_result_ready (pyqtSignal(object)).
+  - CallInfoPopup (QFrame over the main window, like SnrHistoryPopup; hides
+    when the mouse leaves): name, QTH, grid + distance/bearing from my grid,
+    class, QSL (LoTW/eQSL/Mail/Mgr), LoTW last upload; "Open on QRZ.com"
+    button only when QRZ has a record. A tooltip cannot hold a button.
+  - No QRZ login: popup shows LoTW status and "QRZ: no login set".
+  - Password in the macOS Keychain via keyring (new dependency, uv add
+    keyring); service "DXSpotter QRZ", account = QRZ username. Never written
+    to config.toml.
+
+─────────────────────────────────────────────────────────────────────────────
+3. LoTW user list (lotw_users.py new)
+─────────────────────────────────────────────────────────────────────────────
+  - ARRL lotw-user-activity.csv (public, ~6.4 MB, ~239k calls, call/date/
+    time of last upload), cached next to cty.plist, downloaded when >1 day
+    old; falls back to the cached copy if the download fails.
+  - Loaded at startup in a background thread (DXSpotter._start_lotw_load);
+    the 250 ms tick refreshes the "L" column when done (GIL-safe flag).
+  - last_upload(): exact call, then home call; uploaded_within(call, days).
+  - callsign_corrections._home_call made public as home_call (shared).
+
+─────────────────────────────────────────────────────────────────────────────
+4. Spot table columns (spot_window.py)
+─────────────────────────────────────────────────────────────────────────────
+  - New narrow "L" column after Time: "L" if the call uploaded to LoTW
+    within the cutoff, else empty. Header tooltip explains it. Shown in
+    laptop mode.
+  - set_time_column_hidden(): hides Time (Spot Age stays), also in laptop
+    mode; column visibility combined in _apply_column_visibility().
+
+─────────────────────────────────────────────────────────────────────────────
+5. Settings and config (settings_dialog.py, appconfig.py, dxspotter.py)
+─────────────────────────────────────────────────────────────────────────────
+  - Log & Station > Display: "Hide the Time column".
+  - Databases: "LoTW User Activity (ARRL)" (status, cutoff days, 0 = no
+    cutoff, Update button -> background download) and "QRZ.com Lookup"
+    (username, password, Test Login showing subscriber/free/error).
+  - AppConfig: hide_time_column ([ui]); qrz_username, lotw_cutoff_days
+    (new [lookup] section).
+
+Verified: LoTW download/parse (238,810 calls, 0.8 s); QRZ parsing against
+canned XML (free account, session timeout + re-login, not found with
+home-call fallback, bad password); table "L" column, Time hiding with
+laptop mode, popup button/stale-result handling, Settings dialog, config
+round trip (offscreen Qt). ruff: new files clean; no new findings in
+changed files except one intentional broad except in _lotw_load_worker
+(same as _fcc_build_worker). pytest 117 passed, 1 failed (pre-existing
+test_snr_absent_defaults_to_zero). Not yet tested against the live QRZ
+service or the real Keychain.
+
+Constraints: no files deleted; no git actions; numpy docstrings on public
+functions.
+
+FILES CHANGED
+  src/spot_window.py, src/main_window.py, src/dxspotter.py,
+  src/settings_dialog.py, src/appconfig.py, src/callsign_corrections.py,
+  src/lotw_users.py (new), src/qrz_lookup.py (new),
+  src/call_info_popup.py (new), pyproject.toml, uv.lock, Claude_edits.txt
+
+
+=============================================================================
+Claude Code Session Notes — DX Spotter
+=============================================================================
+Date: 2026-12-07 (continued)
+Model: claude-opus-5-5
+
+"Open on QRZ.com" reuses a browser tab already showing qrz.com where the
+platform allows; browser chosen in Settings; manual updated.
+
+─────────────────────────────────────────────────────────────────────────────
+1. browser_tabs.py (new)
+─────────────────────────────────────────────────────────────────────────────
+  - macOS: Safari, Google Chrome, Microsoft Edge, Brave via AppleScript
+    (osascript, script on stdin, URL and site text as argv, never in the
+    script text): first tab whose URL contains "qrz.com" is pointed at the
+    page and brought to front; else a new tab (new window if none).
+    Installed-app check first (telling a missing app makes macOS ask where
+    it is). Permission refused (-1743), timeout or failure -> system
+    default browser (webbrowser.open), new tab.
+  - Windows: Edge (microsoft-edge: protocol) or Chrome via os.startfile;
+    always a new tab (no external tab interface). Linux: system default.
+  - Defaults: macOS Safari, Windows Edge, Linux system default. A key not
+    offered on the platform is treated as the platform default.
+  - Runs in a daemon thread from CallInfoPopup._open_qrz_page; call is
+    URL-quoted.
+
+─────────────────────────────────────────────────────────────────────────────
+2. Settings / config
+─────────────────────────────────────────────────────────────────────────────
+  - Databases > QRZ.com Lookup: "Open QRZ pages in" combo (labels say
+    "reuses a QRZ tab" / "new tab"); note explains platform behavior.
+  - AppConfig.qrz_browser ([lookup] qrz_browser), default per platform.
+  - MainWindow.set_qrz_browser -> CallInfoPopup.set_browser.
+
+─────────────────────────────────────────────────────────────────────────────
+3. Manual (docs/configuration.rst, docs/display.rst)
+─────────────────────────────────────────────────────────────────────────────
+  - configuration.rst: Display section (Hide Time column); Databases tab
+    (CTY, FCC, LoTW cutoff, QRZ login/Keychain/Test Login); "Opening QRZ
+    pages in the browser" with per-platform table, permission prompt and
+    fallbacks; TOML [ui] hide_time_column and new [lookup] section; example.
+  - display.rst: L column; Time can be hidden; right-click actions table
+    (DX Call, SNR/Spot Age, Reporter, QSL) and the QRZ/LoTW popup.
+  - American spelling: labelled -> labeled (configuration.rst), licence ->
+    license (settings_dialog.py), colours -> colors (dxspotter.py),
+    behaviour -> behavior (spot_window.py).
+
+Verified: Safari AppleScript compiles (osacompile); routing and fallbacks
+with stubbed osascript/webbrowser (reuse ok, permission refused -> default
+browser, Chrome not installed -> default browser); config round trip;
+dialog fallback for unknown/empty keys; Sphinx build of edited pages
+without warnings, cross-page link resolves; ruff clean on new modules;
+pytest 117 passed, 1 failed (pre-existing). Not run against a real Safari
+window (would trigger the Automation prompt); Chrome-family script not
+compiled (not installed here); Windows path untested.
+
+FILES CHANGED
+  src/browser_tabs.py (new), src/call_info_popup.py, src/main_window.py,
+  src/settings_dialog.py, src/appconfig.py, src/dxspotter.py,
+  src/spot_window.py, docs/configuration.rst, docs/display.rst,
+  Claude_edits.txt
+
+
+=============================================================================
+Claude Code Session Notes — DX Spotter
+=============================================================================
+Date: 2026-12-07 (continued)
+Model: claude-opus-5-5
+
+docs/display.rst tables brought up to date with the code.
+
+  - Spot table columns: actual 16 columns (DX Call, SNR, Entity, DX Grid,
+    Time, L, Spot Age, dHz, Dist, Mode, Band, Src, Reporter, Rptr Grid,
+    Range, QSL); removed Dir/Country/Age; per-source meaning of dHz, Dist,
+    Reporter, Rptr Grid, Range; Src codes P/W/R/H/T1-T4 and "W+P+T1";
+    one row per (call, band); right-click hints.
+  - Award colors: Worked is teal (was "orange"), Over 100 terracotta/cyan,
+    WAS new orange/yellow; n/a covers wrong band and unknown WAS state.
+  - Award criteria: added DXCC WARC and WAS; 5BD off-band spots are n/a
+    (doc said "New").
+  - Display filters: added "US, AK, HI, VE"; "DXCC only" hides mainland US
+    only (doc said US and Canada).
+
+Verified: Sphinx build without warnings for display.rst. Prose sections
+(Row font styles, Spot deduplication, Band map) not reviewed/changed.
+
+FILES CHANGED
+  docs/display.rst, Claude_edits.txt
+
+
+=============================================================================
+Claude Code Session Notes — DX Spotter
+=============================================================================
+Date: 2026-12-07 (continued)
+Model: claude-opus-5-5
+
+User guide brought up to date with the code.
+
+  - usage.rst: requirements (Python 3.12, keyring), install with uv and
+    fetch-naturalearth, run as python src/dxspotter.py (there is no
+    dxspotter entry point), all CLI options (-m FT/RTTY, -wf), window
+    layout (toolbar, menus, docks incl. World Map / Paper QSL, Laptop
+    Mode), status bar (Rig, T1-T4, PSKR, WSJT-X states), double-click
+    (Tx even/1st, DATA-U/PKTUSB, LSB/USB), WSJT-X integration, rig control
+    (Commander or rigctld), band map (7 zoom buttons, RTTY, hover, band
+    when "All"), CTY via Settings > Databases.
+  - configuration.rst: dialog by tab (Log & Station, WSJT-X / WSPR, PSK
+    Reporter, Communication, DX Cluster with 4 clusters + SSID rule,
+    Databases); Reporter Grid Prefixes filters PSK Reporter spots; what
+    takes effect when; config written on quit; full TOML reference for
+    every key save_config writes; example config.
+  - display.rst prose: row fonts, band map summary, spot updates (1 s
+    batch, per source, re-show interval), per-source expiry.
+  - index.rst: overview (rig backends, QRZ/LoTW, World Map, settings),
+    quick start with uv; typos (formt, entitiy, critera).
+  - source_layout.rst: all modules; API pages for browser_tabs,
+    call_info_popup, lotw_users, qrz_lookup; Qt signals excluded from
+    main_window / spot_window API pages (PyQt docstrings broke the build).
+  - Docstrings: SpotTable (1 s batch, per (call, band) per source),
+    SpotTable.add_spot (1 s), DXSpotter (four clusters, _on_psk_spot,
+    nested list formatting).
+
+Found, not fixed (code, not docs): BandMap ignores the "us_canada" display
+filter (_spot_is_visible falls through to True); "US, AK, HI, VE)" label
+has a stray parenthesis (main_window._DISPLAY_FILTERS).
+
+Verified: Sphinx build with only the pre-existing "_static does not exist"
+warning; pytest 117 passed, 1 failed (pre-existing).
+
+FILES CHANGED
+  docs/usage.rst, docs/configuration.rst, docs/display.rst, docs/index.rst,
+  docs/source_layout.rst, docs/api/main_window.rst, docs/api/spot_window.rst,
+  docs/api/browser_tabs.rst (new), docs/api/call_info_popup.rst (new),
+  docs/api/lotw_users.rst (new), docs/api/qrz_lookup.rst (new),
+  src/spot_window.py, src/dxspotter.py (docstrings only), Claude_edits.txt
+
+
+=============================================================================
+Claude Code Session Notes — DX Spotter
+=============================================================================
+Date: 2026-12-07 (continued)
+Model: claude-opus-5-5
+
+Two display-filter bugs fixed.
+
+  - band_map.py: BandMap._spot_is_visible ignored the "us_canada" display
+    filter (fell through to True, so every spot was drawn). Added
+    _US_CANADA_AK_HI_DXCC (copy of the spot_window constant, as for
+    _MAINLAND_US_DXCC) and the us_canada test.
+  - main_window.py: display filter label "US, AK, HI, VE)" -> "US, AK, HI,
+    VE" (stray parenthesis).
+
+Verified: offscreen check that band map and table agree for all, us_canada
+and dxcc_only over US/VE/KL7/KH6/DL/JA; no new ruff findings; pytest 117
+passed, 1 failed (pre-existing).
+
+FILES CHANGED
+  src/band_map.py, src/main_window.py, Claude_edits.txt
+
+
+=============================================================================
+Claude Code Session Notes — DX Spotter
+=============================================================================
+Date: 2026-12-07 (continued)
+Model: claude-opus-5-5
+
+User confirmed Safari reuses the pinned qrz.com tab. Added a tip to the
+"Opening QRZ pages in the browser" section recommending a pinned qrz.com
+tab as a permanent lookup tab.
+
+Verified: Sphinx build has no new warnings.
+
+FILES CHANGED
+  docs/configuration.rst, Claude_edits.txt

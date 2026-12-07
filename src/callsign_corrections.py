@@ -33,10 +33,22 @@ _JD1 = re.compile(r"^JD1([A-Z])", re.IGNORECASE)
 _3Y = re.compile(r"^3Y(\d)", re.IGNORECASE)
 
 
-def _home_call(call: str) -> str:
-    """Strip /P, /MM, /QRP and similar suffixes; also strip DL/ prefixes.
+def home_call(call: str) -> str:
+    """Return the bare home callsign, without portable prefixes or suffixes.
 
-    Returns the bare home callsign for prefix matching.
+    Strips /P, /MM, /QRP and similar suffixes, and country prefixes such as
+    ``DL/``: the home call is the first ``/``-separated part containing a
+    digit (the first part if none does).
+
+    Parameters
+    ----------
+    call : str
+        Callsign as spotted (e.g. ``'DL/W1AW/P'``).
+
+    Returns
+    -------
+    str
+        The home callsign in upper case (e.g. ``'W1AW'``).
     """
     # Remove leading country prefix (DL/W1AW → W1AW)
     if "/" in call:
@@ -67,7 +79,7 @@ def correct_entity(call: str, info: dict) -> dict:
         A shallow copy of *info* with ``'adif'`` and ``'country'`` corrected
         where necessary.  The original dict is not mutated.
     """
-    home = _home_call(call)
+    home = home_call(call)
 
     # KG4: 3+ letter suffix → US, not Guantanamo Bay
     m = _KG4.match(home)

@@ -19,6 +19,8 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from browser_tabs import platform_default_browser
+
 
 @dataclass
 class AppConfig:
@@ -98,6 +100,22 @@ class AppConfig:
     snr_plot_background : str
         Background color of the command-click SNR history plot: a Qt color
         name or ``'#rrggbb'``.  Default ``'black'``.
+    hide_time_column : bool
+        Hide the spot table's Time column (the Spot Age column stays).
+        Default ``False``.
+    qrz_username : str
+        QRZ.com username for the DX Call right-click lookup; empty for no
+        QRZ lookups.  The password is kept in the system keychain, not in
+        this file (see :mod:`qrz_lookup`).
+    lotw_cutoff_days : int
+        A station counts as a LoTW user (the spot table's "L" column) only
+        if its last LoTW upload is no older than this many days; ``0``
+        accepts any upload.  Default ``365``.
+    qrz_browser : str
+        Browser for the "Open on QRZ.com" button: ``'safari'``,
+        ``'chrome'``, ``'edge'``, ``'brave'`` or ``'default'`` (system
+        default browser, new tab); see :mod:`browser_tabs`.  Default
+        ``'safari'`` on macOS, ``'edge'`` on Windows, ``'default'`` on Linux.
     rx_grid_prefixes : list[str]
         Two-character Maidenhead grid prefixes used to restrict PSK Reporter
         spots to those reported by stations in the operator's region.  Only
@@ -243,6 +261,10 @@ class AppConfig:
     display_filter: str = "all"
     grayline_mode: str = "Log"
     snr_plot_background: str = "black"
+    hide_time_column: bool = False
+    qrz_username: str = ""
+    lotw_cutoff_days: int = 365
+    qrz_browser: str = field(default_factory=platform_default_browser)
     rx_grid_prefixes: list[str] = field(
         default_factory=lambda: ["FM", "FN", "FL", "EL", "EN", "EM"]
     )
@@ -376,6 +398,12 @@ def load_config() -> AppConfig:
     cfg.snr_plot_background = str(
         ui.get("snr_plot_background", cfg.snr_plot_background)
     )
+    cfg.hide_time_column = bool(ui.get("hide_time_column", cfg.hide_time_column))
+
+    lookup = data.get("lookup", {})
+    cfg.qrz_username = str(lookup.get("qrz_username", cfg.qrz_username))
+    cfg.lotw_cutoff_days = int(lookup.get("lotw_cutoff_days", cfg.lotw_cutoff_days))
+    cfg.qrz_browser = str(lookup.get("qrz_browser", cfg.qrz_browser))
 
     rig = data.get("rig", {})
     cfg.rig_control_enabled = bool(
@@ -483,6 +511,13 @@ criterion      = "{cfg.criterion}"
 display_filter = "{cfg.display_filter}"
 grayline_mode  = "{cfg.grayline_mode}"
 snr_plot_background = "{cfg.snr_plot_background}"
+hide_time_column = {"true" if cfg.hide_time_column else "false"}
+
+[lookup]
+# The QRZ password is kept in the system keychain, not here.
+qrz_username     = "{cfg.qrz_username}"
+lotw_cutoff_days = {cfg.lotw_cutoff_days}
+qrz_browser      = "{cfg.qrz_browser}"
 
 [rig]
 rig_control_enabled    = {"true" if cfg.rig_control_enabled else "false"}

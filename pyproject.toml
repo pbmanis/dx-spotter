@@ -33,6 +33,7 @@ dependencies = [
     "black>=26.5.1",
     "pillow>=12.2.0",
     "ruff>=0.17.6",
+    "keyring>=25.7.0",
 ]
 
 [project.scripts]

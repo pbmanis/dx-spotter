@@ -17,6 +17,7 @@ from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
@@ -38,6 +39,7 @@ from PyQt6.QtWidgets import (
 )
 
 from adif_log import RUMLOGNG_DB_PATH
+from browser_tabs import browser_choices, platform_default_browser
 
 
 class SettingsDialog(QDialog):
@@ -52,6 +54,8 @@ class SettingsDialog(QDialog):
     * **UDP Network (WSJT-X and WSPR)** — UDP multicast address and port
       number, shared by WSJT-X and the K2K3 Controller's WSPR spots.
     * **WSJT-X** and **WSPR** — which decodes and reports are shown.
+    * **Databases** — country file, FCC database, LoTW user list (with the
+      LoTW upload cutoff) and the QRZ.com login.
 
     Result values are read back through the read-only properties
     :attr:`my_grid`, :attr:`log_source`, :attr:`adif_path`,
@@ -61,6 +65,8 @@ class SettingsDialog(QDialog):
 
     #: Emitted when the user requests an FCC database rebuild.
     fcc_update_requested = pyqtSignal()
+    #: Emitted when the user requests a LoTW user list download.
+    lotw_update_requested = pyqtSignal()
 
     def __init__(
         self,
@@ -114,6 +120,11 @@ class SettingsDialog(QDialog):
         pskr_no_spot_mins: int = 3,
         cty_path: str = "",
         snr_plot_background: str = "black",
+        hide_time_column: bool = False,
+        qrz_username: str = "",
+        qrz_password: str = "",
+        lotw_cutoff_days: int = 365,
+        qrz_browser: str = "",
         parent=None,
     ) -> None:
         """Build and populate the settings dialog.
@@ -243,6 +254,20 @@ class SettingsDialog(QDialog):
         snr_plot_background : str, optional
             Background color of the command-click SNR history plot (a Qt
             color name or ``'#rrggbb'``).  Default ``'black'``.
+        hide_time_column : bool, optional
+            Whether the spot table's Time column is hidden.  Default
+            ``False``.
+        qrz_username : str, optional
+            QRZ.com username.  Default ``''`` (no QRZ lookups).
+        qrz_password : str, optional
+            QRZ.com password (from the keychain).  Default ``''``.
+        lotw_cutoff_days : int, optional
+            Maximum age in days of a station's last LoTW upload for it to
+            count as a LoTW user; ``0`` accepts any upload.  Default ``365``.
+        qrz_browser : str, optional
+            Browser key for the "Open on QRZ.com" button (see
+            :func:`browser_tabs.browser_choices`).  Default ``''``, or a key
+            not offered on this platform: the platform default.
         parent : QWidget or None, optional
             Optional Qt parent widget.
         """
@@ -325,6 +350,9 @@ class SettingsDialog(QDialog):
             "Background of the SNR history plot (command-click on the World Map)"
         )
         display_form.addRow("SNR Plot Background:", self._snr_background_button)
+        self._hide_time_cb = QCheckBox("Hide the Time column (Spot Age stays)")
+        self._hide_time_cb.setChecked(hide_time_column)
+        display_form.addRow("", self._hide_time_cb)
 
         # ── UDP network, WSJT-X and WSPR ─────────────────────────────────────
         udp_box = QGroupBox("UDP Network (WSJT-X and WSPR)")
@@ -506,7 +534,7 @@ class SettingsDialog(QDialog):
         fcc_layout.addWidget(self._fcc_status_label)
         fcc_layout.addWidget(self._fcc_update_btn)
         fcc_note = QLabel(
-            "Downloads and indexes the FCC ULS amateur licence database "
+            "Downloads and indexes the FCC ULS amateur license database "
             "(~30 MB).  Used to compute reporter distance for DX Cluster "
             "spots.  The download runs in the background; progress appears "
             "in the main window status bar."
@@ -515,6 +543,74 @@ class SettingsDialog(QDialog):
         fcc_note.setStyleSheet("color: #999999; font-size: 10pt;")
         fcc_layout.addWidget(fcc_note)
         self._update_fcc_label()
+
+        # ── LoTW User Activity ────────────────────────────────────────────────
+        lotw_box = QGroupBox("LoTW User Activity (ARRL)")
+        lotw_layout = QVBoxLayout(lotw_box)
+        self._lotw_status_label = QLabel()
+        self._lotw_cutoff_spin = QSpinBox()
+        self._lotw_cutoff_spin.setRange(0, 3650)
+        self._lotw_cutoff_spin.setSuffix(" days")
+        self._lotw_cutoff_spin.setSpecialValueText("no cutoff")
+        self._lotw_cutoff_spin.setValue(lotw_cutoff_days)
+        self._lotw_update_btn = QPushButton("Update LoTW User List…")
+        self._lotw_update_btn.clicked.connect(self._request_lotw_update)
+        lotw_form = QFormLayout()
+        lotw_form.addRow("Last upload within:", self._lotw_cutoff_spin)
+        lotw_layout.addWidget(self._lotw_status_label)
+        lotw_layout.addLayout(lotw_form)
+        lotw_layout.addWidget(self._lotw_update_btn)
+        lotw_note = QLabel(
+            "ARRL's public list of LoTW users and their last upload date (~6 MB, "
+            "no login needed), refreshed at startup when more than a day old.  "
+            'The spot table\'s "L" column marks stations whose last upload is '
+            "within the cutoff; the DX Call right-click popup shows the date."
+        )
+        lotw_note.setWordWrap(True)
+        lotw_note.setStyleSheet("color: #999999; font-size: 10pt;")
+        lotw_layout.addWidget(lotw_note)
+        self._update_lotw_label()
+
+        # ── QRZ.com XML Lookup ────────────────────────────────────────────────
+        qrz_box = QGroupBox("QRZ.com Lookup")
+        qrz_layout = QVBoxLayout(qrz_box)
+        qrz_form = QFormLayout()
+        self._qrz_user_edit = QLineEdit(qrz_username)
+        self._qrz_user_edit.setPlaceholderText("QRZ.com username (blank = no lookups)")
+        self._qrz_password_edit = QLineEdit(qrz_password)
+        self._qrz_password_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        qrz_form.addRow("Username:", self._qrz_user_edit)
+        qrz_form.addRow("Password:", self._qrz_password_edit)
+        self._qrz_browser_combo = QComboBox()
+        choices = browser_choices()
+        for key, label in choices:
+            self._qrz_browser_combo.addItem(label, key)
+        keys = [key for key, _ in choices]
+        selected = qrz_browser if qrz_browser in keys else platform_default_browser()
+        self._qrz_browser_combo.setCurrentIndex(keys.index(selected))
+        qrz_form.addRow("Open QRZ pages in:", self._qrz_browser_combo)
+        qrz_layout.addLayout(qrz_form)
+        qrz_test_row = QHBoxLayout()
+        qrz_test_btn = QPushButton("Test Login")
+        qrz_test_btn.clicked.connect(self._test_qrz_login)
+        self._qrz_status_label = QLabel()
+        qrz_test_row.addWidget(qrz_test_btn)
+        qrz_test_row.addWidget(self._qrz_status_label, 1)
+        qrz_layout.addLayout(qrz_test_row)
+        qrz_note = QLabel(
+            "Used by the DX Call right-click popup.  A free QRZ.com account "
+            "gives basic data (name, city, country); an XML Logbook Data "
+            "subscription gives the full record.  The account type is "
+            "detected at login.  The password is stored in the macOS Keychain, "
+            "not in the config file.\n\n"
+            "macOS: Safari, Chrome, Edge and Brave reuse a tab already showing "
+            "qrz.com (else open one); macOS asks once for permission to control "
+            "the browser.  Windows and the system default browser always open a "
+            "new tab."
+        )
+        qrz_note.setWordWrap(True)
+        qrz_note.setStyleSheet("color: #999999; font-size: 10pt;")
+        qrz_layout.addWidget(qrz_note)
 
         # ── DX Cluster (Telnet) ───────────────────────────────────────────────
         telnet_filter_box = QGroupBox("DX Cluster Filtering")
@@ -734,6 +830,8 @@ class SettingsDialog(QDialog):
         tab_db_layout = QVBoxLayout(tab_db)
         tab_db_layout.addWidget(cty_box)
         tab_db_layout.addWidget(fcc_box)
+        tab_db_layout.addWidget(lotw_box)
+        tab_db_layout.addWidget(qrz_box)
         tab_db_layout.addStretch()
         tabs.addTab(tab_db, "Databases")
 
@@ -789,6 +887,45 @@ class SettingsDialog(QDialog):
                 f"{count:,} callsigns  —  {_fcc.fcc_db_path()}"
             )
         self._fcc_status_label.setText(text)
+
+    def _update_lotw_label(self) -> None:
+        import lotw_users as _lotw
+
+        age = _lotw.lotw_age_days()
+        if age is None:
+            text = "Not downloaded yet."
+        else:
+            days = int(age)
+            text = (
+                f"Age: {days} day{'s' if days != 1 else ''}  —  "
+                f"{_lotw.lotw_user_count():,} callsigns loaded  —  "
+                f"{_lotw.lotw_csv_path()}"
+            )
+        self._lotw_status_label.setText(text)
+
+    def _request_lotw_update(self) -> None:
+        self._lotw_update_btn.setEnabled(False)
+        self._lotw_update_btn.setText("Updating (background)…")
+        self.lotw_update_requested.emit()
+
+    def _test_qrz_login(self) -> None:
+        # Log in with the entered username and password and show the account
+        # type or the error.
+        from PyQt6.QtCore import Qt
+
+        from qrz_lookup import QrzClient, QrzError
+
+        if not self.qrz_username or not self.qrz_password:
+            self._qrz_status_label.setText("Enter a username and password.")
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            text = QrzClient(self.qrz_username, self.qrz_password).login()
+        except (QrzError, OSError) as exc:
+            text = f"Login failed: {exc}"
+        finally:
+            QApplication.restoreOverrideCursor()
+        self._qrz_status_label.setText(text)
 
     def _request_fcc_update(self) -> None:
         self._fcc_update_btn.setEnabled(False)
@@ -1058,6 +1195,31 @@ class SettingsDialog(QDialog):
     def snr_plot_background(self) -> str:
         """Background color chosen for the SNR history plot, as ``'#rrggbb'``."""
         return self._snr_background_button.color().name()
+
+    @property
+    def hide_time_column(self) -> bool:
+        """Whether the spot table's Time column should be hidden."""
+        return self._hide_time_cb.isChecked()
+
+    @property
+    def qrz_username(self) -> str:
+        """QRZ.com username entered in the dialog (stripped)."""
+        return self._qrz_user_edit.text().strip()
+
+    @property
+    def qrz_password(self) -> str:
+        """QRZ.com password entered in the dialog."""
+        return self._qrz_password_edit.text()
+
+    @property
+    def qrz_browser(self) -> str:
+        """Browser key chosen for the "Open on QRZ.com" button."""
+        return self._qrz_browser_combo.currentData()
+
+    @property
+    def lotw_cutoff_days(self) -> int:
+        """Maximum age in days of a LoTW upload; ``0`` for no cutoff."""
+        return self._lotw_cutoff_spin.value()
 
     @property
     def cty_refreshed(self) -> bool:
