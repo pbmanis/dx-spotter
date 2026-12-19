@@ -26,6 +26,7 @@ from appconfig import AppConfig, config_path, load_config, save_config
 from callsign_corrections import correct_entity
 from commander_client import CommanderClient, is_available as commander_available
 import cty_cache
+import error_log
 import fcc_db
 from grayline_view import GraylineView, MapFilesPlaceholder, offer_map_download
 import lotw_users
@@ -36,8 +37,11 @@ from rigctld_client import RigctldClient, is_available as rigctld_available
 from settings_dialog import SettingsDialog
 from spot_store import load_spot_data, save_spot_data
 from spot_window import DataFilter, snr_value
+from call_grids import SPOTTER_GRIDS
+from spotter_locations import SpotterLocator
 from telnet_cluster import TelnetCluster
 from wsjtx_listener import WsjtxListener, freq_to_band
+from version import __version__
 from wspr_live import WsprLivePoller
 
 # Ham band frequency boundaries in kHz; used to map the rig-control VFO to band string.
@@ -170,6 +174,10 @@ class DXSpotter:
         self._lotw_load_thread: threading.Thread | None = None
         self._lotw_status_message: str = ""  # written by worker, read by timer tick
         self._lotw_loaded: bool = False  # set by worker; timer tick refreshes "L" column
+        # Cluster spotter locations (range filter); uses self.cinfo when set
+        self._spotter_locator: SpotterLocator = SpotterLocator(self._country_center)
+        self._spotter_thread: threading.Thread | None = None
+        self._spotter_status_message: str = ""  # written by worker, read by timer tick
 
     # -- radio control --------------------------------------------------------
 
@@ -824,9 +832,9 @@ class DXSpotter:
                 print(f"telnet spot dropped: spotter {spotter} outside US/Canada")
             return
 
-        # Look up spotter lat/lon from FCC DB and compute distance from operator.
-        # Falls back to 0 (range filter bypassed) when the call is not in the DB yet.
-        spotter_pos = fcc_db.lookup_location(spotter)
+        # Spotter lat/lon (see spotter_locations) and its distance from the
+        # operator; 0 (range filter bypassed) only when it cannot be located.
+        spotter_pos = self._spotter_locator.location(spotter)
         if spotter_pos is not None:
             op_lat, op_lon = fcc_db.grid_to_latlon(self.my_grid)
             range_km = int(fcc_db.haversine_km(op_lat, op_lon, *spotter_pos))
@@ -1562,6 +1570,7 @@ class DXSpotter:
 
         app = QApplication(sys.argv)
         app.setStyle("Fusion")
+        error_log.start_session(self._error_state, __version__)
         signal.signal(signal.SIGINT, signal.SIG_DFL)
         # For PyInstaller bundles (sys.frozen=True) the dock icon comes from the
         # bundle's ICNS via Info.plist.  Calling setWindowIcon() here would
@@ -1586,7 +1595,9 @@ class DXSpotter:
         self.window.set_snr_plot_background(cfg.snr_plot_background)
         self.window.set_time_column_hidden(cfg.hide_time_column)
         self.window.set_lotw_cutoff_days(cfg.lotw_cutoff_days)
-        self.window.set_qrz_login(cfg.qrz_username, load_qrz_password(cfg.qrz_username))
+        qrz_password: str = load_qrz_password(cfg.qrz_username)
+        self.window.set_qrz_login(cfg.qrz_username, qrz_password)
+        self._spotter_locator.set_qrz_login(cfg.qrz_username, qrz_password)
         self.window.set_qrz_browser(cfg.qrz_browser)
         self.window.set_max_spot_age(cfg.max_spot_age)
         self._push_data_filter()
@@ -1609,6 +1620,8 @@ class DXSpotter:
             self.window.set_grayline_view(placeholder)
         self.window.show()
         self._start_lotw_load()
+        if SPOTTER_GRIDS.count("rbn") == 0:
+            self._start_spotter_refresh(rbn_only=True)
 
         if _first_run:
             QTimer.singleShot(0, self._open_settings)
@@ -1644,6 +1657,9 @@ class DXSpotter:
             if self._lotw_status_message:
                 self.window.statusBar().showMessage(self._lotw_status_message, 6000)
                 self._lotw_status_message = ""
+            if self._spotter_status_message:
+                self.window.statusBar().showMessage(self._spotter_status_message, 6000)
+                self._spotter_status_message = ""
 
         self._count_timer.timeout.connect(_tick)
         self._count_timer.start(250)
@@ -1889,6 +1905,88 @@ class DXSpotter:
             self._lotw_status_message = f"LoTW user list load failed: {exc}"
         print(self._lotw_status_message)
 
+    def _start_spotter_refresh(self, rbn_only: bool = False) -> None:
+        # Download the RBN skimmer list in the background; unless rbn_only,
+        # also drop the QRZ-derived spotter grids (see SpotterLocator.refresh).
+        if self._spotter_thread is not None and self._spotter_thread.is_alive():
+            return
+        self._spotter_thread = threading.Thread(
+            target=self._spotter_refresh_worker,
+            args=(rbn_only,),
+            daemon=True,
+            name="spotter-refresh",
+        )
+        self._spotter_thread.start()
+
+    def _spotter_refresh_worker(self, rbn_only: bool) -> None:
+        # Run in a daemon thread; sets _spotter_status_message for the timer tick.
+        locator = self._spotter_locator
+        try:
+            count = locator.load_rbn_skimmers() if rbn_only else locator.refresh()
+            self._spotter_status_message = (
+                f"Spotter locations updated: {count:,} RBN skimmers."
+            )
+        except OSError as exc:
+            self._spotter_status_message = f"RBN skimmer list download failed: {exc}"
+            error_log.log_event(self._spotter_status_message)
+        print(self._spotter_status_message)
+
+    def _country_center(self, call: str) -> tuple[float, float] | None:
+        # (lat, lon) of a call's DXCC entity center from the country file, or
+        # None; the last-resort spotter location.
+        if self.cinfo is None:
+            return None
+        try:
+            info: dict = self.cinfo.get_all(call)
+            return float(info["latitude"]), float(info["longitude"])
+        except Exception:  # noqa: BLE001 - pyhamtools raises KeyError and others
+            return None
+
+    def _error_state(self) -> dict[str, str]:
+        # App state recorded with each entry of the session error log; called
+        # from the thread reporting the error.  Widget state is read only on
+        # the main thread.
+        args = self.args
+        state: dict[str, str] = {}
+        if args is not None:
+            state["filters"] = (
+                f"band={args.band} mode={args.mode} range={args.range} "
+                f"decode={args.wsjt_filter} skimmers={args.enable_skimmer_spots} "
+                f"criterion={self._criterion}"
+            )
+        mqtt = self._mqtt_listener
+        if mqtt is None:
+            state["PSKR"] = "off"
+        else:
+            last: float = mqtt.last_message_time
+            age: str = f"{time.time() - last:.0f} s ago" if last else "never"
+            state["PSKR"] = (
+                f"connected={mqtt.connected} last message {age} topic={mqtt.topic}"
+            )
+        for index, cluster in enumerate(
+            (self._telnet1, self._telnet2, self._telnet3, self._telnet4), start=1
+        ):
+            if cluster is not None:
+                state[f"T{index}"] = (
+                    f"{cluster.host}:{cluster.port} connected={cluster.connected}"
+                )
+        wsjt = self.wsjt_listener
+        if wsjt is not None:
+            heartbeat: float = self._last_wsjt_heartbeat
+            state["WSJT-X"] = (
+                f"port={wsjt.port} last heartbeat "
+                + (f"{time.time() - heartbeat:.0f} s ago" if heartbeat else "never")
+            )
+        if self._config.rig_control_enabled:
+            state["rig"] = (
+                f"{self._config.rig_backend} reachable={self._rig_reachable} "
+                f"freq={self._rig_freq_khz:.1f} kHz"
+            )
+        state["reports"] = str(self._report_total)
+        if self.window is not None and threading.current_thread() is threading.main_thread():
+            state.update(self.window.table_state())
+        return state
+
     def _open_settings(self) -> None:
         """Open the Settings dialog; apply changes immediately where possible."""
         if self.window is None:
@@ -1954,6 +2052,7 @@ class DXSpotter:
             parent=self.window,
         )
         dlg.fcc_update_requested.connect(self._start_fcc_update)
+        dlg.spotter_refresh_requested.connect(self._start_spotter_refresh)
         dlg.lotw_update_requested.connect(
             lambda: self._start_lotw_load(force_download=True)
         )
@@ -1994,6 +2093,7 @@ class DXSpotter:
             save_qrz_password(dlg.qrz_username, dlg.qrz_password)
         cfg.qrz_username = dlg.qrz_username
         self.window.set_qrz_login(cfg.qrz_username, dlg.qrz_password)
+        self._spotter_locator.set_qrz_login(cfg.qrz_username, dlg.qrz_password)
         cfg.qrz_browser = dlg.qrz_browser
         self.window.set_qrz_browser(cfg.qrz_browser)
         cfg.rx_grid_prefixes = dlg.rx_grid_prefixes

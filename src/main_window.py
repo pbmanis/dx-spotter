@@ -40,6 +40,7 @@ from pyqtgraph.dockarea import Dock, DockArea
 from pyqtgraph.parametertree import Parameter, ParameterTree
 
 from band_map import BandMap
+from call_grids import DX_GRIDS, is_grid
 from call_info_popup import CallInfoPopup
 from get_propagation import (
     SUN_EVENT_WINDOW_MINUTES,
@@ -753,8 +754,19 @@ class MainWindow(QMainWindow):
             ).start()
 
     def _on_qrz_result(self, result: QrzResult) -> None:
-        # Main thread: show a finished QRZ lookup in the popup.
+        # Main thread: show a finished QRZ lookup in the popup.  The record's
+        # grid goes to the call's rows, and is saved for later spots, when no
+        # spot of the call has a grid; not for a home-call record (a portable
+        # call is elsewhere).
         self._call_info_popup.show_qrz_result(result, self._station_grid)
+        grid: str = result.fields.get("grid", "")
+        if (
+            result.found
+            and result.record_call.upper() == result.call
+            and is_grid(grid)
+            and self._spot_table.apply_qrz_grid(result.call, grid)
+        ):
+            DX_GRIDS.set(result.call, grid, "qrz")
 
     def snr_history(self, call: str) -> list[tuple[float, int, str, str]]:
         """Return a callsign's recent SNR reports (WSJT-X, PSK Reporter, cluster) on the selected band.
@@ -916,6 +928,18 @@ class MainWindow(QMainWindow):
             See :meth:`~spot_window.SpotTable.table_spots`.
         """
         return self._spot_table.table_spots()
+
+    def table_state(self) -> dict[str, str]:
+        """Return a summary of the Spots table's state, for the error log.
+
+        Call from the Qt main thread only.
+
+        Returns
+        -------
+        dict[str, str]
+            See :meth:`~spot_window.SpotTable.table_state`.
+        """
+        return self._spot_table.table_state()
 
     def spot_is_hidden(self, spot: dict) -> bool:
         """Return whether the Spots-table filters would hide a spot.

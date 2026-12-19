@@ -54,8 +54,8 @@ class SettingsDialog(QDialog):
     * **UDP Network (WSJT-X and WSPR)** — UDP multicast address and port
       number, shared by WSJT-X and the K2K3 Controller's WSPR spots.
     * **WSJT-X** and **WSPR** — which decodes and reports are shown.
-    * **Databases** — country file, FCC database, LoTW user list (with the
-      LoTW upload cutoff) and the QRZ.com login.
+    * **Databases** — country file, FCC database, cluster spotter locations,
+      LoTW user list (with the LoTW upload cutoff) and the QRZ.com login.
 
     Result values are read back through the read-only properties
     :attr:`my_grid`, :attr:`log_source`, :attr:`adif_path`,
@@ -67,6 +67,8 @@ class SettingsDialog(QDialog):
     fcc_update_requested = pyqtSignal()
     #: Emitted when the user requests a LoTW user list download.
     lotw_update_requested = pyqtSignal()
+    #: Emitted when the user requests a refresh of the spotter locations.
+    spotter_refresh_requested = pyqtSignal()
 
     def __init__(
         self,
@@ -544,6 +546,26 @@ class SettingsDialog(QDialog):
         fcc_layout.addWidget(fcc_note)
         self._update_fcc_label()
 
+        # ── Cluster Spotter Locations ─────────────────────────────────────────
+        spotter_box = QGroupBox("Cluster Spotter Locations")
+        spotter_layout = QVBoxLayout(spotter_box)
+        self._spotter_status_label = QLabel()
+        self._spotter_refresh_btn = QPushButton("Refresh Spotter Locations…")
+        self._spotter_refresh_btn.clicked.connect(self._request_spotter_refresh)
+        spotter_layout.addWidget(self._spotter_status_label)
+        spotter_layout.addWidget(self._spotter_refresh_btn)
+        spotter_note = QLabel(
+            "Grids of DX Cluster spotters outside the FCC database, for the "
+            "range filter: the Reverse Beacon Network skimmer list, plus QRZ "
+            "lookups (XML subscription needed) of other spotters as they "
+            "appear.  Refresh downloads the RBN list again and repeats the "
+            "QRZ lookups as spotters reappear."
+        )
+        spotter_note.setWordWrap(True)
+        spotter_note.setStyleSheet("color: #999999; font-size: 10pt;")
+        spotter_layout.addWidget(spotter_note)
+        self._update_spotter_label()
+
         # ── LoTW User Activity ────────────────────────────────────────────────
         lotw_box = QGroupBox("LoTW User Activity (ARRL)")
         lotw_layout = QVBoxLayout(lotw_box)
@@ -830,6 +852,7 @@ class SettingsDialog(QDialog):
         tab_db_layout = QVBoxLayout(tab_db)
         tab_db_layout.addWidget(cty_box)
         tab_db_layout.addWidget(fcc_box)
+        tab_db_layout.addWidget(spotter_box)
         tab_db_layout.addWidget(lotw_box)
         tab_db_layout.addWidget(qrz_box)
         tab_db_layout.addStretch()
@@ -887,6 +910,19 @@ class SettingsDialog(QDialog):
                 f"{count:,} callsigns  —  {_fcc.fcc_db_path()}"
             )
         self._fcc_status_label.setText(text)
+
+    def _update_spotter_label(self) -> None:
+        from call_grids import SPOTTER_GRIDS
+
+        self._spotter_status_label.setText(
+            f"{SPOTTER_GRIDS.count('rbn'):,} RBN skimmers, "
+            f"{SPOTTER_GRIDS.count('qrz'):,} from QRZ  —  {SPOTTER_GRIDS.path}"
+        )
+
+    def _request_spotter_refresh(self) -> None:
+        self._spotter_refresh_btn.setEnabled(False)
+        self._spotter_refresh_btn.setText("Refreshing (background)…")
+        self.spotter_refresh_requested.emit()
 
     def _update_lotw_label(self) -> None:
         import lotw_users as _lotw

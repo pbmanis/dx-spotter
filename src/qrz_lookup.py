@@ -36,6 +36,12 @@ _TIMEOUT_S: float = 10.0
 # SubExp value QRZ reports for a free (non-subscriber) account
 _NON_SUBSCRIBER: str = "non-subscriber"
 
+# Passwords read from or saved to the keychain this session, by username.
+# Each keychain read can raise a macOS access prompt (again after every
+# rebuild of the app bundle, whose code signature changes), so it is read
+# at most once per session.
+_password_cache: dict[str, str] = {}
+
 
 class QrzError(Exception):
     """A QRZ login or lookup error reported by the server (e.g. a bad password)."""
@@ -232,15 +238,21 @@ def load_qrz_password(username: str) -> str:
     -------
     str
         The stored password, or ``''`` if none is stored, *username* is
-        empty, or the keychain cannot be read.
+        empty, or the keychain cannot be read.  The keychain is read once
+        per session; later calls return the remembered value.
     """
     if not username:
         return ""
+    cached: str | None = _password_cache.get(username)
+    if cached is not None:
+        return cached
     try:
-        return keyring.get_password(KEYCHAIN_SERVICE, username) or ""
+        password: str = keyring.get_password(KEYCHAIN_SERVICE, username) or ""
     except keyring.errors.KeyringError as exc:
         print(f"Could not read the QRZ password from the keychain: {exc}")
-        return ""
+        return ""  # not remembered: read again next time
+    _password_cache[username] = password
+    return password
 
 
 def save_qrz_password(username: str, password: str) -> None:
@@ -258,7 +270,11 @@ def save_qrz_password(username: str, password: str) -> None:
     try:
         if password:
             keyring.set_password(KEYCHAIN_SERVICE, username, password)
-        elif keyring.get_password(KEYCHAIN_SERVICE, username) is not None:
+        else:
             keyring.delete_password(KEYCHAIN_SERVICE, username)
+    except keyring.errors.PasswordDeleteError:
+        pass  # no password was stored
     except keyring.errors.KeyringError as exc:
         print(f"Could not save the QRZ password to the keychain: {exc}")
+        return
+    _password_cache[username] = password

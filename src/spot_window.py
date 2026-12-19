@@ -24,7 +24,8 @@ _MAINLAND_US_DXCC : int
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 import math
 import os
@@ -39,6 +40,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import QPoint, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QFontDatabase, QIcon, QPixmap
 
+from call_grids import DX_GRIDS
 import fcc_db
 import lotw_users
 from wsjtx_listener import NOT_GRIDS
@@ -295,6 +297,17 @@ def _with_earlier_grid(spot: dict, grid: str) -> dict:
         distance: int = int(qth_distance(grid, spot['rl']))
     except (ValueError, KeyError):
         return spot
+    return {**spot, 'loc': grid, 'distance': distance}
+
+
+def _with_grid(spot: dict, grid: str) -> dict:
+    # Copy of a gridless spot with a grid from a QRZ lookup, and the distance
+    # from it to the reporter when the reporter's grid is known (cluster
+    # spots have none and keep their distance).
+    try:
+        distance: int = int(qth_distance(grid, spot.get('rl', '')))
+    except ValueError:
+        distance = spot.get('distance', 0)
     return {**spot, 'loc': grid, 'distance': distance}
 
 
@@ -659,9 +672,8 @@ class SpotTable(QWidget):
         wsjt_spot['rp'] = f"{snr:+d}"  # the stored copy, not a shared dict
         row: int = self._find_row(key)
         if row >= 0:
-            self.table.setSortingEnabled(False)  # so the row does not move
-            self._refill_row(row, key)
-            self.table.setSortingEnabled(True)
+            with self._frozen():  # so the row does not move
+                self._refill_row(row, key)
 
     def table_spots(self) -> list[dict]:
         """Return the spots in all rows, including those hidden by the filters.
@@ -720,6 +732,67 @@ class SpotTable(QWidget):
             Saved spot dicts.
         """
         self._pending_spots.extend(spots)
+
+    def apply_qrz_grid(self, call: str, grid: str) -> bool:
+        """Give a call's spots a grid found by a QRZ lookup, if none has a grid.
+
+        The grid is applied only when no stored spot of the call (on any
+        band) has a grid from the spot itself or from WSJT-X; the call's
+        rows are then redrawn with it.
+
+        Parameters
+        ----------
+        call : str
+            Callsign as shown in the table.
+        grid : str
+            Maidenhead locator from QRZ.
+
+        Returns
+        -------
+        bool
+            ``True`` if the grid was applied (the call has spots and none
+            had a grid).
+        """
+        keys: list[tuple[str, str]] = [key for key in self._spots if key[0] == call]
+        if not keys or any(
+            spot.get('loc') for key in keys for spot in self._spots[key].values()
+        ):
+            return False
+        with self._frozen():
+            for key in keys:
+                self._spots[key] = {
+                    src: _with_grid(spot, grid) for src, spot in self._spots[key].items()
+                }
+                row: int = self._find_row(key)
+                if row >= 0:
+                    self._refill_row(row, key)
+        return True
+
+    def table_state(self) -> dict[str, str]:
+        """Return a summary of the table's state, for the error log.
+
+        Call from the Qt main thread only.
+
+        Returns
+        -------
+        dict[str, str]
+            Label -> value: row counts, stored and pending spots, whether
+            repaints and sorting are on, and the display settings.
+        """
+        rows: int = self.table.rowCount()
+        hidden: int = sum(1 for row in range(rows) if self.table.isRowHidden(row))
+        return {
+            'table': (
+                f"rows={rows} hidden={hidden} stored={len(self._spots)} "
+                f"pending={len(self._pending_spots)} "
+                f"updates={self.table.updatesEnabled()} "
+                f"sorting={self.table.isSortingEnabled()}"
+            ),
+            'display': (
+                f"filter={self._display_filter} max_age={self._max_age_secs // 60} min "
+                f"data_filter={self._data_filter}"
+            ),
+        }
 
     def spot_is_hidden(self, spot: dict) -> bool:
         """Return whether the current filters would hide a spot's row.
@@ -872,15 +945,26 @@ class SpotTable(QWidget):
     def _apply_display_filter(self) -> None:
         # Re-choose each row's spot for the new filters (a hidden spot may
         # now show, or the shown one be hidden), then notify the map.
+        with self._frozen():
+            for row in range(self.table.rowCount()):
+                key: tuple[str, str] | None = self._row_key(row)
+                if key in self._spots:
+                    self._refill_row(row, key)
+        self.filter_changed.emit()
+
+    @contextmanager
+    def _frozen(self) -> Iterator[None]:
+        # Turn off sorting and repaints for a batch of row edits, and always
+        # turn them back on: pyqtgraph's excepthook lets a slot that raises
+        # return normally, which would otherwise leave the table unpainted
+        # (stale) for the rest of the session.
         self.table.setSortingEnabled(False)
         self.table.setUpdatesEnabled(False)
-        for row in range(self.table.rowCount()):
-            key: tuple[str, str] | None = self._row_key(row)
-            if key in self._spots:
-                self._refill_row(row, key)
-        self.table.setUpdatesEnabled(True)
-        self.table.setSortingEnabled(True)
-        self.filter_changed.emit()
+        try:
+            yield
+        finally:
+            self.table.setUpdatesEnabled(True)
+            self.table.setSortingEnabled(True)
 
     def _spot_passes(self, spot: dict) -> bool:
         # Whether the current filters show a spot.
@@ -935,18 +1019,15 @@ class SpotTable(QWidget):
                 keys.add(key)
         if not keys:
             return
-        self.table.setSortingEnabled(False)
-        self.table.setUpdatesEnabled(False)
-        for key in keys:
-            # Move the call's row on this band to the top (rows of the call
-            # on other bands are separate)
-            row: int = self._find_row(key)
-            if row >= 0:
-                self.table.removeRow(row)
-            self.table.insertRow(0)
-            self._refill_row(0, key)
-        self.table.setUpdatesEnabled(True)
-        self.table.setSortingEnabled(True)   # may reorder rows
+        with self._frozen():  # re-enabling sorting may reorder rows
+            for key in keys:
+                # Move the call's row on this band to the top (rows of the call
+                # on other bands are separate)
+                row: int = self._find_row(key)
+                if row >= 0:
+                    self.table.removeRow(row)
+                self.table.insertRow(0)
+                self._refill_row(0, key)
         self.table.resizeColumnsToContents()
         self.table.scrollToTop()
 
@@ -968,6 +1049,10 @@ class SpotTable(QWidget):
         if src in _GRID_LOOKBACK_SOURCES and not spot['loc']:
             earlier: str = next((s['loc'] for s in stored.values() if s.get('loc')), '')
             spot = _with_earlier_grid(spot, earlier[:6])
+        if not spot['loc']:
+            qrz_grid: str | None = DX_GRIDS.grid(spot['call'], exact=True)
+            if qrz_grid:
+                spot = _with_grid(spot, qrz_grid)
         kinds: set[str] = set(spot.get('kinds', ()))
         if src == 'wsjt':
             if previous is not None:
@@ -1175,68 +1260,64 @@ class SpotTable(QWidget):
     def _restyle_all(self) -> None:
         adif = self._adif_log
         criterion = self._criterion
-        self.table.setSortingEnabled(False)
-        self.table.setUpdatesEnabled(False)
-        for row in range(self.table.rowCount()):
-            call_item = self.table.item(row, CALL_COL)
-            if call_item is None:
-                continue
-            data = call_item.data(Qt.ItemDataRole.UserRole)
-            if not isinstance(data, dict):
-                continue
-            dxcc = data.get('dxcc', -1)
-            band = data.get('band', '')
-            mode = data.get('mode', '')
-            call = call_item.text()
+        with self._frozen():
+            for row in range(self.table.rowCount()):
+                call_item = self.table.item(row, CALL_COL)
+                if call_item is None:
+                    continue
+                data = call_item.data(Qt.ItemDataRole.UserRole)
+                if not isinstance(data, dict):
+                    continue
+                dxcc = data.get('dxcc', -1)
+                band = data.get('band', '')
+                mode = data.get('mode', '')
+                call = call_item.text()
 
-            state = ''
-            if criterion == 'was':
-                conf_list, wkd_list = [], []
-                if adif is None:
-                    status = 'new'
-                else:
-                    state = adif.resolve_was_state(call, dxcc)
-                    status = adif.was_status(state, band)
-            elif adif is not None:
-                if adif.mode_matches_criterion(mode, criterion):
-                    status = _effective_status(adif.award_status(dxcc, band, criterion),
-                                               criterion, band, adif)
-                    conf_list, wkd_list = adif.criterion_qso_details(dxcc, band, criterion)
-                else:
-                    status, conf_list, wkd_list = 'n/a', [], []
-            else:
-                status, conf_list, wkd_list = 'new', [], []
-
-            color_key = 'was_new' if criterion == 'was' and status == 'new' else status
-            bg_hex, fg_hex = AWARD_COLORS.get(color_key, AWARD_COLORS['new'])
-            bg = QColor(bg_hex)
-            fg = QColor(fg_hex)
-
-            for col in range(self.table.columnCount()):
-                item = self.table.item(row, col)
-                if item is not None:
-                    item.setBackground(bg)
-                    item.setForeground(fg)
-
-            qsl_item = self.table.item(row, QSL_COL)
-            if qsl_item is not None:
+                state = ''
                 if criterion == 'was':
-                    qsl_item.setText(_was_qsl_label(status, state, band))
+                    conf_list, wkd_list = [], []
+                    if adif is None:
+                        status = 'new'
+                    else:
+                        state = adif.resolve_was_state(call, dxcc)
+                        status = adif.was_status(state, band)
+                elif adif is not None:
+                    if adif.mode_matches_criterion(mode, criterion):
+                        status = _effective_status(adif.award_status(dxcc, band, criterion),
+                                                   criterion, band, adif)
+                        conf_list, wkd_list = adif.criterion_qso_details(dxcc, band, criterion)
+                    else:
+                        status, conf_list, wkd_list = 'n/a', [], []
                 else:
-                    qsl_item.setText(_award_qsl_label(status, criterion, band, conf_list, wkd_list))
+                    status, conf_list, wkd_list = 'new', [], []
 
-            # Update Entity column: show "US <state>" for WAS, restore original otherwise.
-            country_item = self.table.item(row, ENTITY_COL)
-            if country_item is not None:
-                orig_country: str = country_item.data(Qt.ItemDataRole.UserRole) or country_item.text()
-                if criterion == 'was' and dxcc == 291:
-                    was_state = state if state else ('?' if '/' in call else '')
-                    country_item.setText(f"US {was_state}" if was_state else "US")
-                else:
-                    country_item.setText(orig_country)
+                color_key = 'was_new' if criterion == 'was' and status == 'new' else status
+                bg_hex, fg_hex = AWARD_COLORS.get(color_key, AWARD_COLORS['new'])
+                bg = QColor(bg_hex)
+                fg = QColor(fg_hex)
 
-        self.table.setUpdatesEnabled(True)
-        self.table.setSortingEnabled(True)
+                for col in range(self.table.columnCount()):
+                    item = self.table.item(row, col)
+                    if item is not None:
+                        item.setBackground(bg)
+                        item.setForeground(fg)
+
+                qsl_item = self.table.item(row, QSL_COL)
+                if qsl_item is not None:
+                    if criterion == 'was':
+                        qsl_item.setText(_was_qsl_label(status, state, band))
+                    else:
+                        qsl_item.setText(_award_qsl_label(status, criterion, band, conf_list, wkd_list))
+
+                # Update Entity column: show "US <state>" for WAS, restore original otherwise.
+                country_item = self.table.item(row, ENTITY_COL)
+                if country_item is not None:
+                    orig_country: str = country_item.data(Qt.ItemDataRole.UserRole) or country_item.text()
+                    if criterion == 'was' and dxcc == 291:
+                        was_state = state if state else ('?' if '/' in call else '')
+                        country_item.setText(f"US {was_state}" if was_state else "US")
+                    else:
+                        country_item.setText(orig_country)
 
     # -- age update -----------------------------------------------------------
 
@@ -1262,19 +1343,18 @@ class SpotTable(QWidget):
                 item.setText(_format_age(int(now - unix_time)))
         if not changed:
             return
-        self.table.setSortingEnabled(False)
-        for row, key in reversed(changed):  # bottom up: removals keep the rows above in place
-            live: dict[str, dict] = {
-                src: s for src, s in self._spots[key].items()
-                if now - s.get('unix_time', now) <= self._max_age_secs
-            }
-            if live:
-                self._spots[key] = live
-                self._refill_row(row, key)
-            else:
-                del self._spots[key]
-                self.table.removeRow(row)
-        self.table.setSortingEnabled(True)
+        with self._frozen():
+            for row, key in reversed(changed):  # bottom up: removals keep the rows above in place
+                live: dict[str, dict] = {
+                    src: s for src, s in self._spots[key].items()
+                    if now - s.get('unix_time', now) <= self._max_age_secs
+                }
+                if live:
+                    self._spots[key] = live
+                    self._refill_row(row, key)
+                else:
+                    del self._spots[key]
+                    self.table.removeRow(row)
 
     # -- context menu ---------------------------------------------------------
 

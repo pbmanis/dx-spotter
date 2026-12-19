@@ -48,6 +48,8 @@ import time
 from collections import deque
 from collections.abc import Callable
 
+import error_log
+
 # Standard format: "DX de <spotter>: <freq> <dx_call> <comment>"
 # Groups: (spotter_call, freq_kHz, dx_call, comment)
 _SPOT_RE = re.compile(
@@ -173,6 +175,11 @@ _SSB_SEGMENTS: tuple[tuple[float, float], ...] = (
 # Number of most recent lines received from the node kept for the status-bar
 # tooltip (see TelnetCluster.recent_lines)
 _RECENT_LINE_COUNT: int = 16
+
+# A session shorter than this (e.g. a node dropping a duplicate login right
+# after it) does not reset the reconnect back-off, so such a node is not
+# reconnected to every few seconds.
+_STABLE_SESSION_S: float = 60.0
 
 # Type alias for the spot callback
 SpotCallback = Callable[[dict], None]
@@ -363,17 +370,24 @@ class TelnetCluster(threading.Thread):
         delay = 5.0
         while not self._stop_event.is_set():
             try:
+                started: float = time.monotonic()
                 self._connect_and_run()
-                delay = 5.0
+                if time.monotonic() - started >= _STABLE_SESSION_S:
+                    delay = 5.0
             except OSError as exc:
                 if not self._stop_event.is_set():
-                    print(
+                    message: str = (
                         f"Telnet cluster {self._index} "
                         f"({self._host}:{self._port}): {exc}"
                     )
+                    print(message)
+                    error_log.log_event(message)
             except Exception as exc:
                 if not self._stop_event.is_set():
                     print(f"Telnet cluster {self._index}: unexpected error: {exc}")
+                    error_log.log_exception(
+                        f"Telnet cluster {self._index} ({self._host}:{self._port})"
+                    )
             if not self._stop_event.is_set():
                 self._stop_event.wait(delay)
                 delay = min(delay * 2, 60.0)
@@ -415,6 +429,16 @@ class TelnetCluster(threading.Thread):
                     if not chunk:
                         print(
                             f"Telnet cluster {self._index}: connection closed by server"
+                        )
+                        # The node's last lines usually say why (e.g. a
+                        # duplicate login or an unknown callsign)
+                        last: str = " | ".join(
+                            line for _, line in self.recent_lines()[-3:]
+                        )
+                        error_log.log_event(
+                            f"Telnet cluster {self._index} ({self._host}:{self._port}): "
+                            f"connection closed by server as {self._callsign}; "
+                            f"last lines: {last}"
                         )
                         break
                     buf += _strip_iac(chunk)

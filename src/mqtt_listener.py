@@ -24,9 +24,12 @@ from __future__ import annotations
 
 import json
 import time
+import traceback
 from typing import Callable
 
 import paho.mqtt.client as mqtt
+
+import error_log
 
 # Callable receiving a raw PSK Reporter JSON payload dict.
 SpotCallback = Callable[[dict], None]
@@ -154,6 +157,8 @@ class MqttListener:
         # Fired by paho on clean or unclean disconnect.
         self._connected = False
         print(f"MQTT: disconnected (rc={rc})")
+        if rc.is_failure:
+            error_log.log_event(f"MQTT: disconnected (rc={rc})")
 
     def _handle_message(self, client, userdata, msg) -> None:
         # Parse incoming JSON and forward raw payload to the caller's callback.
@@ -163,4 +168,12 @@ class MqttListener:
         except json.JSONDecodeError as exc:
             print(f"MQTT: JSON decode error: {exc}")
             return
-        self._on_spot(payload)
+        # paho re-raises a callback exception out of its network thread,
+        # which ends the thread: the feed stops for good while ``connected``
+        # stays True.  Report the bad payload and keep the thread alive.
+        try:
+            self._on_spot(payload)
+        except Exception:  # noqa: BLE001 - any exception ends paho's thread
+            print(f"MQTT: error handling payload {payload!r}")
+            traceback.print_exc()
+            error_log.log_exception(f"MQTT: error handling payload {payload!r}")

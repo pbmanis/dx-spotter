@@ -400,7 +400,6 @@ class BandMap(QWidget):
         self._display_filter: str = "all"
         self._data_filter: DataFilter = DataFilter()
         self._max_age_secs: int = 30 * 60
-        self.freq_map = []  # List of frequencies "in use" to help select an open spot.
         self._plot.scene().sigMouseClicked.connect(self._on_mouse_clicked)
         self._plot.scene().sigMouseMoved.connect(self._on_mouse_moved)
 
@@ -660,7 +659,6 @@ class BandMap(QWidget):
             )
             self._plot.addItem(bandwidth)
             self._plot_items.append(bandwidth)
-            self.freq_map.append(list(f_low_high))
 
             # angle=75 → 15° off vertical; anchor=(0,1) places the bottom of the
             # pre-rotation bbox at (freq_khz, snr) so the label rises from the
