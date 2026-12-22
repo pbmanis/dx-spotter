@@ -1838,7 +1838,6 @@ class DXSpotter:
 
         app = QApplication(sys.argv)
         app.setStyle("Fusion")
-        error_log.start_session(self._error_state, __version__)
         # Every exit closes the network connections: Ctrl-C / SIGTERM quit
         # through aboutToQuit (the 250 ms timer below lets Python see the
         # signal), unhandled exceptions go through the excepthook, and atexit
@@ -1847,6 +1846,9 @@ class DXSpotter:
         signal.signal(signal.SIGTERM, lambda *_: app.quit())
         sys.excepthook = self._on_unhandled_exception
         atexit.register(self._close_sources)
+        # After the excepthook above: the session log's hook records an
+        # unhandled exception, then chains to it (close sources and exit)
+        error_log.start_session(self._error_state, __version__)
         # For PyInstaller bundles (sys.frozen=True) the dock icon comes from the
         # bundle's ICNS via Info.plist.  Calling setWindowIcon() here would
         # override it with a PyQt6-created NSImage sized incorrectly by macOS.
@@ -2189,13 +2191,10 @@ class DXSpotter:
             state["PSKR"] = (
                 f"connected={mqtt.connected} last message {age} topic={mqtt.topic}"
             )
-        for index, cluster in enumerate(
-            (self._telnet1, self._telnet2, self._telnet3, self._telnet4), start=1
-        ):
-            if cluster is not None:
-                state[f"T{index}"] = (
-                    f"{cluster.host}:{cluster.port} connected={cluster.connected}"
-                )
+        for index, cluster in sorted(self._telnet_clusters.items()):
+            state[f"T{index}"] = (
+                f"{cluster.host}:{cluster.port} connected={cluster.connected}"
+            )
         wsjt = self.wsjt_listener
         if wsjt is not None:
             heartbeat: float = self._last_wsjt_heartbeat

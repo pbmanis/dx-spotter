@@ -207,6 +207,8 @@ class MqttListener:
         self._connected = False
         print(f"MQTT: disconnected (rc={rc})")
         connection_log.log(_LOG_SOURCE, connection_log.EVENT, f"disconnected ({rc})")
+        if rc.is_failure:
+            error_log.log_event(f"MQTT: disconnected (rc={rc})")
 
     def _handle_log(self, client, userdata, level, buf: str) -> None:
         # Paho's protocol log ("Sending CONNECT", "Received CONNACK", ...) for
@@ -220,8 +222,6 @@ class MqttListener:
                 connection_log.log(_LOG_SOURCE, connection_log.RECEIVED, buf[9:])
         else:
             connection_log.log(_LOG_SOURCE, connection_log.EVENT, buf)
-        if rc.is_failure:
-            error_log.log_event(f"MQTT: disconnected (rc={rc})")
 
     def _handle_message(self, client, userdata, msg) -> None:
         # Parse incoming JSON and forward raw payload to the caller's callback.

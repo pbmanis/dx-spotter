@@ -2755,3 +2755,40 @@ Verified with a local fake node only (no real cluster contacted): IAC DO
 TERMINAL-TYPE / WILL ECHO / AYT logged; parting text without newline shown;
 normal close and SO_LINGER-0 reset each reported correctly.  pytest 118
 passed, 1 pre-existing failure.
+
+----------------------------------------------------------------------
+2026-12-22  Merge check: 14ffba9 (error log, spotter locations; other
+computer) combined with this session's connection work (949f92f)
+
+Every line 14ffba9 added to the four shared files (dxspotter.py,
+main_window.py, mqtt_listener.py, telnet_cluster.py) is present in HEAD
+(4 only reformatted).  Merge errors found and fixed:
+  1. mqtt_listener.py — 14ffba9's "if rc.is_failure: error_log.log_event"
+     had landed at the end of _handle_log (no rc there) instead of
+     _handle_disconnect: NameError on every paho log call, which ends
+     paho's network thread, so PSKR would stop at the first packet.
+     Moved back into _handle_disconnect.
+  2. telnet_cluster.py — the error_log "connection closed by server" entry
+     sat outside "if not self._stopping", so every quit and sleep (our
+     "bye") logged a false server drop.  Moved inside.  Removed the unused
+     run() "started" and _STABLE_SESSION_S (14ffba9's back-off fix,
+     superseded by the 5-minute retry rule).
+  3. dxspotter.py _error_state — used the removed self._telnet1.._telnet4
+     (error_log caught the AttributeError, so each entry said "state
+     unavailable"); now iterates self._telnet_clusters.
+  4. dxspotter.py run() — sys.excepthook was set after
+     error_log.start_session(), replacing its hook, so unhandled exceptions
+     were never written to the session log.  start_session() now runs
+     after, so its hook records the exception and chains to
+     _on_unhandled_exception (close sources, report, exit).
+
+Verified with local fakes only: pyflakes clean; pytest 118 passed, 1
+pre-existing failure; connection-log, MQTT and controller scripts (drop,
+sleep/wake, normal quit, exception exit rc 1); error log (in the scratchpad)
+records the traceback with T1/T2/PSKR state and no false drop for T2.
+
+Note: dx-spotter.spec is ignored by git (.gitignore "*.spec"), so the
+cross-platform spec exists only on this computer.
+  - error_log.py module docstring: replaced "pyqtgraph's hook lets the app
+    continue" with the actual behavior (record, then chain to the app's
+    hook, which closes connections, shows the exit report and exits).

@@ -8,11 +8,12 @@ from a provider set by :func:`start_session`.  Only the most recent
 :data:`KEEP_SESSIONS` session logs are kept.
 
 Uncaught exceptions are captured through :data:`sys.excepthook` (which
-includes exceptions in Qt slots: pyqtgraph's hook lets the app continue
-after them, so they would otherwise go unseen in the app bundle) and
-:data:`threading.excepthook`.  Code that catches an exception itself
-reports it with :func:`log_exception`; connection events are reported with
-:func:`log_event`.
+includes exceptions in Qt slots) and :data:`threading.excepthook`.  The
+hook installed by :func:`start_session` records the exception, then chains
+to the hook installed before it (the app's, which closes the network
+connections, shows the exit report and exits).  Code that catches an
+exception itself reports it with :func:`log_exception`; connection events
+are reported with :func:`log_event`.
 
 Log location: ``~/Library/Application Support/DXSpotter/logs/session-<UTC>.log``
 """

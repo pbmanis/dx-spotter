@@ -185,11 +185,6 @@ RECONNECT_DELAY_S: float = 300.0
 # the socket is shut down from this side.
 _BYE_TIMEOUT_S: float = 1.0
 
-# A session shorter than this (e.g. a node dropping a duplicate login right
-# after it) does not reset the reconnect back-off, so such a node is not
-# reconnected to every few seconds.
-_STABLE_SESSION_S: float = 60.0
-
 # Type alias for the spot callback
 SpotCallback = Callable[[dict], None]
 
@@ -467,7 +462,6 @@ class TelnetCluster(threading.Thread):
         """Main loop: connect and receive spots; retry after network errors."""
         while not self._stop_event.is_set():
             try:
-                started: float = time.monotonic()
                 self._connect_and_run()
             except OSError as exc:
                 if not self._stop_event.is_set():
@@ -574,16 +568,17 @@ class TelnetCluster(threading.Thread):
                                 f"{time.time() - self._last_sent_time:.0f} s "
                                 f"after our last line); not reconnecting",
                             )
-                        # The node's last lines usually say why (e.g. a
-                        # duplicate login or an unknown callsign)
-                        last: str = " | ".join(
-                            line for _, line in self.recent_lines()[-3:]
-                        )
-                        error_log.log_event(
-                            f"Telnet cluster {self._index} ({self._host}:{self._port}): "
-                            f"connection closed by server as {self._callsign}; "
-                            f"last lines: {last}"
-                        )
+                            # The node's last lines usually say why (e.g. a
+                            # duplicate login or an unknown callsign)
+                            last: str = " | ".join(
+                                line for _, line in self.recent_lines()[-3:]
+                            )
+                            error_log.log_event(
+                                f"Telnet cluster {self._index} "
+                                f"({self._host}:{self._port}): "
+                                f"connection closed by server as {self._callsign}; "
+                                f"last lines: {last}"
+                            )
                         break
                     iac_commands: list[str] = []
                     buf += _strip_iac(chunk, iac_commands)

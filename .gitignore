@@ -21,6 +21,7 @@ config/*.mpy
 *.so
 
 # Distribution / packaging
+!dx-spotter.spec
 .Python
 build/
 build_linux/
