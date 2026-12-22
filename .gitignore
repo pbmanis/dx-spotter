@@ -21,7 +21,6 @@ config/*.mpy
 *.so
 
 # Distribution / packaging
-!dx-spotter.spec
 .Python
 build/
 build_linux/
@@ -49,6 +48,9 @@ MANIFEST
 #  before PyInstaller builds the exe, so as to inject date/other infos into it.
 *.manifest
 *.spec
+# The project's own spec is hand-written and must be tracked; this exception
+# must come after "*.spec" (the last matching rule wins)
+!dx-spotter.spec
 
 # Installer logs
 pip-log.txt

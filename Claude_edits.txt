@@ -2792,3 +2792,20 @@ cross-platform spec exists only on this computer.
   - error_log.py module docstring: replaced "pyqtgraph's hook lets the app
     continue" with the actual behavior (record, then chain to the app's
     hook, which closes connections, shows the exit report and exits).
+
+----------------------------------------------------------------------
+2026-12-22  Version 0.4.6.0
+
+  - build_app.sh failed at "uv sync --inexact": src/version.py held
+    "0.4.5qa22aa.0" (from 14ffba9), not a valid PEP 440 version, so
+    Hatchling could not build the project package.  Set to "0.4.6.0".
+  - dx-spotter.spec hard-coded CFBundleShortVersionString / CFBundleVersion
+    "0.3.1", contrary to version.py's docstring; now imports __version__
+    from src/version.py.  "Greyline" -> "Grayline" in a spec comment.
+  - README.md: 0.4.6.0 history entry.
+  Verified: uv build of the wheel succeeds (dx_spotter-0.4.6.0); spec
+  compiles.  App not built.
+  - .gitignore: "!dx-spotter.spec" (line 24) came before "*.spec" (line
+    51), and the last matching rule wins, so the spec was still ignored and
+    had never been committed.  Moved the exception to just after "*.spec";
+    git status now lists dx-spotter.spec as untracked.

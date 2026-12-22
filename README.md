@@ -53,6 +53,14 @@ You can download cty plist from https://www.country-files.com/cty/cty.plist and 
 
 # History
 
+0.4.6.0 : 2026-12-22.
+
+* Cluster, PSKR and WSPR connections: one connection per source, opened at startup and closed on every exit (with a popup listing what was closed); retry only after 5 minutes on a network error; no retry when the server drops or refuses the session (popup with Reconnect / Open Settings).
+* Connections are closed before system sleep and reopened after wake (macOS, Windows, Linux).
+* File → Logging Connections… shows the live traffic of one connection (sent in red, received in white), including the session's earlier sent lines, telnet control sequences and how a node ended a session.
+* Session error log, better handling of spotter locations.
+* Build scripts for Windows and Linux; macOS build installs PyObjC.
+
 0.4.4.0 : 2026-12-22.
 
 * fix connection issues (reconnecting).
