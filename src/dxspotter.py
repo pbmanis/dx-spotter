@@ -6,42 +6,47 @@ ADIF / RumLogNG contact log.  Application entry point is :func:`main`.
 """
 
 import argparse
+import atexit
 import html
 import math
 import signal
 import sys
 import threading
 import time
-from typing import Callable, ClassVar
+import traceback
+from collections.abc import Callable
+from typing import ClassVar
 
 from colorama import Fore, Style
-from pyhamtools import LookupLib, Callinfo
+from pyhamtools import Callinfo, LookupLib
 from pyhamtools.locator import calculate_distance as qth_distance
-
 from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
-from adif_log import ADIFLog, read_qso_records
-from appconfig import AppConfig, config_path, load_config, save_config
-from callsign_corrections import correct_entity
-from commander_client import CommanderClient, is_available as commander_available
 import cty_cache
 import error_log
 import fcc_db
-from grayline_view import GraylineView, MapFilesPlaceholder, offer_map_download
 import lotw_users
+from adif_log import ADIFLog, read_qso_records
+from appconfig import AppConfig, config_path, load_config, save_config
+from call_grids import SPOTTER_GRIDS
+from callsign_corrections import correct_entity
+from commander_client import CommanderClient
+from commander_client import is_available as commander_available
+from grayline_view import GraylineView, MapFilesPlaceholder, offer_map_download
 from main_window import MainWindow, make_app_icon
 from mqtt_listener import MqttListener
+from power_events import PowerEventMonitor
 from qrz_lookup import load_qrz_password, save_qrz_password
-from rigctld_client import RigctldClient, is_available as rigctld_available
+from rigctld_client import RigctldClient
+from rigctld_client import is_available as rigctld_available
 from settings_dialog import SettingsDialog
 from spot_store import load_spot_data, save_spot_data
 from spot_window import DataFilter, snr_value
-from call_grids import SPOTTER_GRIDS
 from spotter_locations import SpotterLocator
 from telnet_cluster import TelnetCluster
-from wsjtx_listener import WsjtxListener, freq_to_band
 from version import __version__
+from wsjtx_listener import WsjtxListener, freq_to_band
 from wspr_live import WsprLivePoller
 
 # Ham band frequency boundaries in kHz; used to map the rig-control VFO to band string.
@@ -140,11 +145,19 @@ class DXSpotter:
         self._grayline_view: GraylineView | None = None
         self.adif_log: ADIFLog | None = None
         self.wsjt_listener: WsjtxListener | None = None
-        self._telnet1: TelnetCluster | None = None
-        self._telnet2: TelnetCluster | None = None
-        self._telnet3: TelnetCluster | None = None
-        self._telnet4: TelnetCluster | None = None
+        # Open DX cluster sessions by index (1-4); a cluster whose session the
+        # node closed stays here (dropped_by_server) until reconnected or closed.
+        self._telnet_clusters: dict[int, TelnetCluster] = {}
+        self._telnet_drops_shown: set[int] = set()  # drop popup already shown
         self._mqtt_listener: MqttListener | None = None
+        self._pskr_refusal_shown: bool = False
+        # Sleep / wake: sources closed before sleep, reopened after wake
+        self._power_monitor: PowerEventMonitor | None = None
+        self._wake_timer: QTimer | None = None
+        self._telnet_resume: set[int] = set()
+        self._pskr_resume: bool = False
+        self._exit_report_shown: bool = False
+        self._fatal_error: bool = False  # an unhandled exception is exiting the app
         # Polls wspr.live for stations that heard this callsign's WSPR transmissions.
         self._wspr_live: WsprLivePoller | None = None
         # Spot ids of "who heard me" reports already shown; reports arrive from
@@ -152,9 +165,9 @@ class DXSpotter:
         # shown once.
         self._wspr_heard_ids: set[int] = set()
         self._wspr_heard_lock = threading.Lock()
-        self._psk_call_times: dict[str, float] = (
-            {}
-        )  # call -> last-shown epoch (reshow gate)
+        self._psk_call_times: dict[
+            str, float
+        ] = {}  # call -> last-shown epoch (reshow gate)
         self._current_adif_path: str = ""
         self._criterion: str = "mixed"
         self._config: AppConfig = AppConfig()
@@ -173,7 +186,9 @@ class DXSpotter:
         self._fcc_status_message: str = ""  # written by worker, read by timer tick
         self._lotw_load_thread: threading.Thread | None = None
         self._lotw_status_message: str = ""  # written by worker, read by timer tick
-        self._lotw_loaded: bool = False  # set by worker; timer tick refreshes "L" column
+        self._lotw_loaded: bool = (
+            False  # set by worker; timer tick refreshes "L" column
+        )
         # Cluster spotter locations (range filter); uses self.cinfo when set
         self._spotter_locator: SpotterLocator = SpotterLocator(self._country_center)
         self._spotter_thread: threading.Thread | None = None
@@ -459,6 +474,246 @@ class DXSpotter:
         if self._mqtt_listener is not None and self.topic:
             self._mqtt_listener.resubscribe(self.topic)
             print(f"Restarted — subscribed to: {self.topic}")
+
+    # -- data-source connections ------------------------------------------------
+
+    _TELNET_INDICES: ClassVar[tuple[int, ...]] = (1, 2, 3, 4)
+    # After wake, wait for the network (Wi-Fi rejoin, DHCP) before reconnecting
+    _WAKE_RECONNECT_DELAY_MS: ClassVar[int] = 15_000
+
+    def _start_telnet(self, index: int) -> None:
+        # (Re)open DX cluster <index> from the config, closing any existing
+        # session first; leaves it closed when disabled or incomplete.
+        self._stop_telnet(index)
+        self._telnet_drops_shown.discard(index)
+        cfg = self._config
+        prefix = f"telnet{index}_"
+        host: str = getattr(cfg, prefix + "host")
+        callsign: str = getattr(cfg, prefix + "callsign")
+        if not (getattr(cfg, prefix + "enabled") and host and callsign):
+            return
+        cluster = TelnetCluster(
+            host,
+            getattr(cfg, prefix + "port"),
+            callsign,
+            on_spot=lambda raw, i=index: self._on_telnet_spot(raw, i),
+            index=index,
+            command=getattr(cfg, prefix + "command"),
+        )
+        self._telnet_clusters[index] = cluster
+        cluster.start()
+
+    def _stop_telnet(self, index: int) -> str:
+        # Log out of DX cluster <index> and forget it.  Returns a line for the
+        # exit report, or "" if it was not open.
+        cluster = self._telnet_clusters.pop(index, None)
+        if cluster is None:
+            return ""
+        if cluster.dropped_by_server:
+            state = "already closed by the node"
+        elif cluster.connected:
+            state = "logged out (bye) and closed"
+        else:
+            state = "connection attempts stopped"
+        cluster.stop()
+        address = f"{cluster.host}:{cluster.port}"
+        return f"T{index}  {address} as {cluster.login_callsign}: {state}"
+
+    def _start_pskr(self) -> None:
+        # (Re)open the PSK Reporter MQTT connection, or leave it closed when
+        # PSKR is disabled.
+        self._stop_pskr()
+        self._pskr_refusal_shown = False
+        if not self._config.pskr_enabled:
+            return
+        assert self.topic is not None
+        self._mqtt_listener = MqttListener(
+            host=self._config.pskr_host,
+            port=self._config.pskr_port,
+            topic=self.topic,
+            on_spot=self._on_psk_spot,
+        )
+        self._mqtt_listener.start()
+
+    def _stop_pskr(self) -> str:
+        # Disconnect from PSK Reporter.  Returns a line for the exit report,
+        # or "" if it was not open.
+        listener = self._mqtt_listener
+        if listener is None:
+            return ""
+        self._mqtt_listener = None
+        if listener.refused_reason:
+            state = "connection was refused by the broker"
+        elif listener.connected:
+            state = "disconnected"
+        else:
+            state = "connection attempts stopped"
+        listener.stop()
+        return f"PSKR  {listener.host}:{listener.port}: {state}"
+
+    def _close_sources(self) -> list[str]:
+        """Close every network data source: clusters, PSKR, wspr.live, WSJT-X.
+
+        Called on every kind of exit (``aboutToQuit``, the unhandled-exception
+        hook, and ``atexit``); safe to call more than once.
+
+        Returns
+        -------
+        list of str
+            One line per source that was open, for the exit report.  Empty if
+            everything was already closed.
+        """
+        if self._wake_timer is not None:
+            self._wake_timer.stop()
+        if self._power_monitor is not None:
+            self._power_monitor.stop()
+        self._rig_poll_stop_event.set()
+        lines: list[str] = [
+            self._stop_telnet(index) for index in sorted(self._telnet_clusters)
+        ]
+        lines.append(self._stop_pskr())
+        if self._wspr_live is not None:
+            self._wspr_live.stop()
+            self._wspr_live = None
+            lines.append("WSPR  wspr.live poller: stopped")
+        if self.wsjt_listener is not None:
+            port = self.wsjt_listener.port
+            self.wsjt_listener.stop()
+            self.wsjt_listener = None
+            lines.append(f"WSJT-X  UDP port {port}: closed")
+        lines = [line for line in lines if line]
+        for line in lines:
+            print(f"Closed: {line}")
+        return lines
+
+    def _show_exit_report(self, lines: list[str], error: str = "") -> None:
+        # Modal list of the connections closed at exit; waits for OK.  Shown
+        # once, without a parent because the main window may already be gone.
+        if self._exit_report_shown or QApplication.instance() is None:
+            return
+        self._exit_report_shown = True
+        closed = "\n".join(f"•  {line}" for line in lines)
+        box = QMessageBox()
+        if error:
+            box.setIcon(QMessageBox.Icon.Critical)
+            box.setWindowTitle("DX Spotter stopped on an error")
+            box.setText("DX Spotter stopped because of an unexpected error.")
+            box.setDetailedText(error)
+        else:
+            box.setIcon(QMessageBox.Icon.Information)
+            box.setWindowTitle("DX Spotter is closing")
+            box.setText("DX Spotter is closing.")
+        box.setInformativeText(
+            f"Connections closed:\n{closed}" if lines else "No connections were open."
+        )
+        box.setStandardButtons(QMessageBox.StandardButton.Ok)
+        box.exec()
+
+    def _on_unhandled_exception(self, exc_type, exc_value, exc_tb) -> None:
+        # sys.excepthook.  Without it PyQt6 aborts on an exception raised in a
+        # slot, which skips aboutToQuit and leaves the sessions to time out on
+        # the nodes.  Print the traceback, close every connection, show the
+        # report, then exit (aboutToQuit then saves the config).  A second
+        # exception while shutting down is only printed.
+        text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        print(text, file=sys.stderr)
+        if self._fatal_error:
+            return
+        self._fatal_error = True
+        self._show_exit_report(self._close_sources(), error=text)
+        QApplication.exit(1)
+
+    def _on_will_sleep(self) -> None:
+        # Before system sleep: log out of the clusters and disconnect from
+        # PSKR, so the nodes see a clean logout rather than a session that
+        # times out.  Sources halted by the server (dropped / refused) stay
+        # closed after wake.  wspr.live (a poll) and WSJT-X (local UDP) are
+        # left as they are.
+        if self._wake_timer is not None:
+            self._wake_timer.stop()
+        for index, cluster in list(self._telnet_clusters.items()):
+            if not cluster.dropped_by_server:
+                self._telnet_resume.add(index)
+                self._stop_telnet(index)
+        listener = self._mqtt_listener
+        if listener is not None and not listener.refused_reason:
+            self._pskr_resume = True
+            self._stop_pskr()
+        print("System sleep: cluster and PSKR connections closed")
+
+    def _on_did_wake(self) -> None:
+        # After wake: reopen the sources closed for sleep once the network is up.
+        if self._wake_timer is None:
+            return
+        print(f"System wake: reconnecting in {self._WAKE_RECONNECT_DELAY_MS // 1000} s")
+        self._wake_timer.start(self._WAKE_RECONNECT_DELAY_MS)
+
+    def _resume_after_wake(self) -> None:
+        # Reopen the cluster and PSKR connections closed by _on_will_sleep.
+        for index in sorted(self._telnet_resume):
+            self._start_telnet(index)
+        self._telnet_resume.clear()
+        if self._pskr_resume:
+            self._start_pskr()
+            self._pskr_resume = False
+
+    def _show_telnet_drop(self, index: int) -> None:
+        # Tell the user that DX cluster <index> closed the session and offer
+        # to reconnect; DX Spotter does not retry such a session on its own.
+        cluster = self._telnet_clusters.get(index)
+        if self.window is None or cluster is None or not cluster.dropped_by_server:
+            return
+        box = QMessageBox(self.window)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(f"T{index}: DX cluster closed the session")
+        box.setText(
+            f"<b>{html.escape(cluster.host)}:{cluster.port}</b> closed the "
+            f"session for <b>{html.escape(cluster.login_callsign)}</b>."
+        )
+        box.setInformativeText(
+            "This usually means the same login is already in use, for example "
+            "by DX Spotter running on another computer. The node may also "
+            "have rejected the login, or be restarting.\n\n"
+            "Close the other session, or change the login callsign (e.g. a "
+            "different -SSID) in Settings. DX Spotter will not reconnect to "
+            "this cluster until you choose Reconnect."
+        )
+        recent = "\n".join(line for _, line in cluster.recent_lines())
+        if recent:
+            box.setDetailedText(f"Last lines from the node:\n{recent}")
+        reconnect_btn = box.addButton("Reconnect", QMessageBox.ButtonRole.AcceptRole)
+        settings_btn = box.addButton(
+            "Open Settings…", QMessageBox.ButtonRole.ActionRole
+        )
+        box.addButton("Leave Disconnected", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is reconnect_btn:
+            self._start_telnet(index)
+        elif box.clickedButton() is settings_btn:
+            self._open_settings()
+
+    def _show_pskr_refused(self) -> None:
+        # Tell the user that the PSK Reporter broker refused the connection
+        # and offer to try again; it is not retried automatically.
+        listener = self._mqtt_listener
+        if self.window is None or listener is None or not listener.refused_reason:
+            return
+        box = QMessageBox(self.window)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("PSK Reporter refused the connection")
+        box.setText(
+            f"<b>{html.escape(listener.host)}:{listener.port}</b> refused the "
+            f"connection: {html.escape(listener.refused_reason)}."
+        )
+        box.setInformativeText(
+            "DX Spotter will not reconnect to PSK Reporter until you choose "
+            "Reconnect (or change the PSKR settings)."
+        )
+        reconnect_btn = box.addButton("Reconnect", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Leave Disconnected", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is reconnect_btn:
+            self._start_pskr()
 
     # -- PSK Reporter spot callback -------------------------------------------
 
@@ -823,7 +1078,7 @@ class DXSpotter:
         # Optionally hide telnet-derived spots from outside the US or Canada
         # (Settings → DX Cluster → "Only show spots from US/Canada spotters").
         spotter = raw["rc"]
-        spotter = spotter[:-2] if spotter.endswith("-#") else spotter
+        spotter = spotter.removesuffix("-#")
         if self._config.telnet_us_ca_spotters_only and self.get_dxcc(spotter) not in (
             291,
             1,
@@ -1013,8 +1268,7 @@ class DXSpotter:
                         )
                     else:
                         self._report_rig(
-                            f"Rig QSY failed for {_call}: "
-                            f"{'; '.join(result.errors)}"
+                            f"Rig QSY failed for {_call}: {'; '.join(result.errors)}"
                         )
 
                 threading.Thread(target=_qsy_digital, daemon=True).start()
@@ -1082,6 +1336,12 @@ class DXSpotter:
             self.window.set_pskr_status("PSKR: disabled", ok=None)
             return
         listener = self._mqtt_listener
+        if listener is not None and listener.refused_reason:
+            self.window.set_pskr_status(f"PSKR: {DISCONNECTED} refused", ok=False)
+            if not self._pskr_refusal_shown:
+                self._pskr_refusal_shown = True
+                QTimer.singleShot(0, self._show_pskr_refused)
+            return
         if listener is None or not listener.connected:
             self.window.set_pskr_status(f"PSKR: {DISCONNECTED}", ok=None)
             return
@@ -1098,20 +1358,24 @@ class DXSpotter:
 
     def _update_telnet_status(self) -> None:
         # Poll each cluster's connected property and update the T1-T4 status bar labels.
+        # A cluster whose session the node closed gets a one-time popup.
         if self.window is None:
             return
-        for index, cluster in (
-            (1, self._telnet1),
-            (2, self._telnet2),
-            (3, self._telnet3),
-            (4, self._telnet4),
-        ):
+        for index in self._TELNET_INDICES:
+            cluster = self._telnet_clusters.get(index)
             if cluster is None:
                 self.window.set_telnet_status(
                     index, f"T{index}: {DISCONNECTED}", ok=None
                 )
             elif cluster.connected:
                 self.window.set_telnet_status(index, f"T{index}: {CONNECTED}", ok=True)
+            elif cluster.dropped_by_server:
+                self.window.set_telnet_status(
+                    index, f"T{index}: {DISCONNECTED} dropped", ok=False
+                )
+                if index not in self._telnet_drops_shown:
+                    self._telnet_drops_shown.add(index)
+                    QTimer.singleShot(0, lambda i=index: self._show_telnet_drop(i))
             else:
                 self.window.set_telnet_status(
                     index, f"T{index}: {CONNECTING}", ok=False
@@ -1120,14 +1384,14 @@ class DXSpotter:
     def _show_telnet_info(self, index: int) -> None:
         # Build the right-click tooltip for status-bar label T<index>: address,
         # login, state, post-login command, and the latest lines from the node.
+        # For a session the node closed, show the drop popup instead, which
+        # offers to reconnect.
         if self.window is None:
             return
-        cluster = {
-            1: self._telnet1,
-            2: self._telnet2,
-            3: self._telnet3,
-            4: self._telnet4,
-        }.get(index)
+        cluster = self._telnet_clusters.get(index)
+        if cluster is not None and cluster.dropped_by_server:
+            self._show_telnet_drop(index)
+            return
         if cluster is None:
             host = getattr(self._config, f"telnet{index}_host", "")
             port = getattr(self._config, f"telnet{index}_port", 0)
@@ -1137,7 +1401,13 @@ class DXSpotter:
             ]
             recent: list[tuple[float, str]] = []
         else:
-            status = "connected" if cluster.connected else "connecting…"
+            if cluster.connected:
+                status = "connected"
+            elif cluster.retry_time:
+                retry_utc = time.strftime("%H:%M:%SZ", time.gmtime(cluster.retry_time))
+                status = f"connection lost; retrying at {retry_utc}"
+            else:
+                status = "connecting…"
             rows = [
                 f"Address: {html.escape(cluster.host)}:{cluster.port}",
                 f"Login: {html.escape(cluster.login_callsign)}",
@@ -1283,7 +1553,9 @@ class DXSpotter:
 
         def _run() -> None:
             if not avail_fn(host, port):
-                self._report_rig(f"Rig unreachable at {host}:{port} — is the bridge up?")
+                self._report_rig(
+                    f"Rig unreachable at {host}:{port} — is the bridge up?"
+                )
                 return
             try:
                 client = client_cls(host=host, port=port, timeout=timeout)
@@ -1294,9 +1566,7 @@ class DXSpotter:
                 self._report_rig(f"Rig QSY error for {call}: {exc}")
                 return
             if result.success:
-                self._report_rig(
-                    f"Rig QSY: {call} → {freq_khz:.3f} kHz {rig_mode}"
-                )
+                self._report_rig(f"Rig QSY: {call} → {freq_khz:.3f} kHz {rig_mode}")
             else:
                 self._report_rig(
                     f"Rig QSY failed for {call}: {'; '.join(result.errors)}"
@@ -1375,9 +1645,7 @@ class DXSpotter:
                 f"Rig VFO override: reported {freq:.1f} kHz -> band {band!r} "
                 f"(replacing filter {self.args.band!r})"
             )
-        self.window._params.child("Data Filters").child("Band").setValue(
-            band
-        )  # noqa: SLF001
+        self.window._params.child("Data Filters").child("Band").setValue(band)
 
     def _update_rig_status_indicator(self) -> None:
         # Called from the 250 ms Qt timer.  Refresh the left-side rig-control
@@ -1571,7 +1839,14 @@ class DXSpotter:
         app = QApplication(sys.argv)
         app.setStyle("Fusion")
         error_log.start_session(self._error_state, __version__)
-        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        # Every exit closes the network connections: Ctrl-C / SIGTERM quit
+        # through aboutToQuit (the 250 ms timer below lets Python see the
+        # signal), unhandled exceptions go through the excepthook, and atexit
+        # is the backstop for anything else that ends the interpreter.
+        signal.signal(signal.SIGINT, lambda *_: app.quit())
+        signal.signal(signal.SIGTERM, lambda *_: app.quit())
+        sys.excepthook = self._on_unhandled_exception
+        atexit.register(self._close_sources)
         # For PyInstaller bundles (sys.frozen=True) the dock icon comes from the
         # bundle's ICNS via Info.plist.  Calling setWindowIcon() here would
         # override it with a PyQt6-created NSImage sized incorrectly by macOS.
@@ -1671,15 +1946,7 @@ class DXSpotter:
         )
         self._rig_poll_thread.start()
 
-        if cfg.pskr_enabled:
-            self._mqtt_listener = MqttListener(
-                host=cfg.pskr_host,
-                port=cfg.pskr_port,
-                topic=self.topic,
-                on_spot=self._on_psk_spot,
-            )
-            self._mqtt_listener.start()
-
+        self._start_pskr()
         self._restart_wspr_live()
 
         if self.args.wsjt:
@@ -1702,46 +1969,17 @@ class DXSpotter:
             self.window.set_wsjt_status("WSJT-X: disabled", ok=None)
 
         # Start DX cluster telnet connections if configured
-        if cfg.telnet1_enabled and cfg.telnet1_host and cfg.telnet1_callsign:
-            self._telnet1 = TelnetCluster(
-                cfg.telnet1_host,
-                cfg.telnet1_port,
-                cfg.telnet1_callsign,
-                on_spot=lambda raw: self._on_telnet_spot(raw, 1),
-                index=1,
-                command=cfg.telnet1_command,
-            )
-            self._telnet1.start()
-        if cfg.telnet2_enabled and cfg.telnet2_host and cfg.telnet2_callsign:
-            self._telnet2 = TelnetCluster(
-                cfg.telnet2_host,
-                cfg.telnet2_port,
-                cfg.telnet2_callsign,
-                on_spot=lambda raw: self._on_telnet_spot(raw, 2),
-                index=2,
-                command=cfg.telnet2_command,
-            )
-            self._telnet2.start()
-        if cfg.telnet3_enabled and cfg.telnet3_host and cfg.telnet3_callsign:
-            self._telnet3 = TelnetCluster(
-                cfg.telnet3_host,
-                cfg.telnet3_port,
-                cfg.telnet3_callsign,
-                on_spot=lambda raw: self._on_telnet_spot(raw, 3),
-                index=3,
-                command=cfg.telnet3_command,
-            )
-            self._telnet3.start()
-        if cfg.telnet4_enabled and cfg.telnet4_host and cfg.telnet4_callsign:
-            self._telnet4 = TelnetCluster(
-                cfg.telnet4_host,
-                cfg.telnet4_port,
-                cfg.telnet4_callsign,
-                on_spot=lambda raw: self._on_telnet_spot(raw, 4),
-                index=4,
-                command=cfg.telnet4_command,
-            )
-            self._telnet4.start()
+        for index in self._TELNET_INDICES:
+            self._start_telnet(index)
+
+        self._power_monitor = PowerEventMonitor()
+        self._power_monitor.will_sleep.connect(self._on_will_sleep)
+        self._power_monitor.did_wake.connect(self._on_did_wake)
+        if self._power_monitor.start():
+            print("Sleep/wake monitoring enabled")
+        self._wake_timer = QTimer()
+        self._wake_timer.setSingleShot(True)
+        self._wake_timer.timeout.connect(self._resume_after_wake)
 
         def _save_and_cleanup():
             self._save_config()
@@ -1749,21 +1987,7 @@ class DXSpotter:
                 save_spot_data(
                     {**self.window.spot_data(), "report_counts": self._report_counts}
                 )
-            self._rig_poll_stop_event.set()
-            if self._mqtt_listener is not None:
-                self._mqtt_listener.stop()
-            if self.wsjt_listener is not None:
-                self.wsjt_listener.stop()
-            if self._wspr_live is not None:
-                self._wspr_live.stop()
-            if self._telnet1 is not None:
-                self._telnet1.stop()
-            if self._telnet2 is not None:
-                self._telnet2.stop()
-            if self._telnet3 is not None:
-                self._telnet3.stop()
-            if self._telnet4 is not None:
-                self._telnet4.stop()
+            self._show_exit_report(self._close_sources())
 
         app.aboutToQuit.connect(_save_and_cleanup)
         sys.exit(app.exec())
@@ -1811,7 +2035,7 @@ class DXSpotter:
         """Collect current UI state into self._config and write to disk."""
         if self.window is None or self.args is None:
             return
-        s = self.window._collect_settings()  # noqa: SLF001
+        s = self.window._collect_settings()
         cfg = self._config
         cfg.my_grid = self.my_grid
         cfg.band = s.get("band") or cfg.band
@@ -1819,7 +2043,9 @@ class DXSpotter:
         cfg.decode_filter = s.get("wsjt_filter", cfg.decode_filter)
         cfg.max_range = s.get("range") or 0
         cfg.max_spot_age = s.get("max_spot_age", cfg.max_spot_age)
-        cfg.enable_skimmer_spots = s.get("enable_skimmer_spots", cfg.enable_skimmer_spots)
+        cfg.enable_skimmer_spots = s.get(
+            "enable_skimmer_spots", cfg.enable_skimmer_spots
+        )
         cfg.criterion = self.window.get_criterion()
         cfg.display_filter = self.window.get_display_filter()
         if self._grayline_view is not None:  # None: map files not downloaded
@@ -1973,9 +2199,8 @@ class DXSpotter:
         wsjt = self.wsjt_listener
         if wsjt is not None:
             heartbeat: float = self._last_wsjt_heartbeat
-            state["WSJT-X"] = (
-                f"port={wsjt.port} last heartbeat "
-                + (f"{time.time() - heartbeat:.0f} s ago" if heartbeat else "never")
+            state["WSJT-X"] = f"port={wsjt.port} last heartbeat " + (
+                f"{time.time() - heartbeat:.0f} s ago" if heartbeat else "never"
             )
         if self._config.rig_control_enabled:
             state["rig"] = (
@@ -1983,7 +2208,10 @@ class DXSpotter:
                 f"freq={self._rig_freq_khz:.1f} kHz"
             )
         state["reports"] = str(self._report_total)
-        if self.window is not None and threading.current_thread() is threading.main_thread():
+        if (
+            self.window is not None
+            and threading.current_thread() is threading.main_thread()
+        ):
             state.update(self.window.table_state())
         return state
 
@@ -2114,114 +2342,20 @@ class DXSpotter:
         cfg.rigctld_timeout = dlg.rigctld_timeout
         cfg.rigctld_verify_delay = dlg.rigctld_verify_delay
 
-        # Restart telnet clusters if any of their settings changed
-        t1_changed = (
-            cfg.telnet1_enabled != dlg.telnet1_enabled
-            or cfg.telnet1_host != dlg.telnet1_host
-            or cfg.telnet1_port != dlg.telnet1_port
-            or cfg.telnet1_callsign != dlg.telnet1_callsign
-            or cfg.telnet1_command != dlg.telnet1_command
-        )
-        cfg.telnet1_enabled = dlg.telnet1_enabled
-        cfg.telnet1_host = dlg.telnet1_host
-        cfg.telnet1_port = dlg.telnet1_port
-        cfg.telnet1_callsign = dlg.telnet1_callsign
-        cfg.telnet1_command = dlg.telnet1_command
-        if t1_changed:
-            if self._telnet1 is not None:
-                self._telnet1.stop()
-            self._telnet1 = None
-            if cfg.telnet1_enabled and cfg.telnet1_host and cfg.telnet1_callsign:
-                self._telnet1 = TelnetCluster(
-                    cfg.telnet1_host,
-                    cfg.telnet1_port,
-                    cfg.telnet1_callsign,
-                    on_spot=lambda raw: self._on_telnet_spot(raw, 1),
-                    index=1,
-                    command=cfg.telnet1_command,
-                )
-                self._telnet1.start()
-
-        t2_changed = (
-            cfg.telnet2_enabled != dlg.telnet2_enabled
-            or cfg.telnet2_host != dlg.telnet2_host
-            or cfg.telnet2_port != dlg.telnet2_port
-            or cfg.telnet2_callsign != dlg.telnet2_callsign
-            or cfg.telnet2_command != dlg.telnet2_command
-        )
-        cfg.telnet2_enabled = dlg.telnet2_enabled
-        cfg.telnet2_host = dlg.telnet2_host
-        cfg.telnet2_port = dlg.telnet2_port
-        cfg.telnet2_callsign = dlg.telnet2_callsign
-        cfg.telnet2_command = dlg.telnet2_command
-        if t2_changed:
-            if self._telnet2 is not None:
-                self._telnet2.stop()
-            self._telnet2 = None
-            if cfg.telnet2_enabled and cfg.telnet2_host and cfg.telnet2_callsign:
-                self._telnet2 = TelnetCluster(
-                    cfg.telnet2_host,
-                    cfg.telnet2_port,
-                    cfg.telnet2_callsign,
-                    on_spot=lambda raw: self._on_telnet_spot(raw, 2),
-                    index=2,
-                    command=cfg.telnet2_command,
-                )
-                self._telnet2.start()
-
-        t3_changed = (
-            cfg.telnet3_enabled != dlg.telnet3_enabled
-            or cfg.telnet3_host != dlg.telnet3_host
-            or cfg.telnet3_port != dlg.telnet3_port
-            or cfg.telnet3_callsign != dlg.telnet3_callsign
-            or cfg.telnet3_command != dlg.telnet3_command
-        )
-        cfg.telnet3_enabled = dlg.telnet3_enabled
-        cfg.telnet3_host = dlg.telnet3_host
-        cfg.telnet3_port = dlg.telnet3_port
-        cfg.telnet3_callsign = dlg.telnet3_callsign
-        cfg.telnet3_command = dlg.telnet3_command
-        if t3_changed:
-            if self._telnet3 is not None:
-                self._telnet3.stop()
-            self._telnet3 = None
-            if cfg.telnet3_enabled and cfg.telnet3_host and cfg.telnet3_callsign:
-                self._telnet3 = TelnetCluster(
-                    cfg.telnet3_host,
-                    cfg.telnet3_port,
-                    cfg.telnet3_callsign,
-                    on_spot=lambda raw: self._on_telnet_spot(raw, 3),
-                    index=3,
-                    command=cfg.telnet3_command,
-                )
-                self._telnet3.start()
-
-        t4_changed = (
-            cfg.telnet4_enabled != dlg.telnet4_enabled
-            or cfg.telnet4_host != dlg.telnet4_host
-            or cfg.telnet4_port != dlg.telnet4_port
-            or cfg.telnet4_callsign != dlg.telnet4_callsign
-            or cfg.telnet4_command != dlg.telnet4_command
-        )
-        cfg.telnet4_enabled = dlg.telnet4_enabled
-        cfg.telnet4_host = dlg.telnet4_host
-        cfg.telnet4_port = dlg.telnet4_port
-        cfg.telnet4_callsign = dlg.telnet4_callsign
-        cfg.telnet4_command = dlg.telnet4_command
-        if t4_changed:
-            if self._telnet4 is not None:
-                self._telnet4.stop()
-            self._telnet4 = None
-            if cfg.telnet4_enabled and cfg.telnet4_host and cfg.telnet4_callsign:
-                self._telnet4 = TelnetCluster(
-                    cfg.telnet4_host,
-                    cfg.telnet4_port,
-                    cfg.telnet4_callsign,
-                    on_spot=lambda raw: self._on_telnet_spot(raw, 4),
-                    index=4,
-                    command=cfg.telnet4_command,
-                )
-                self._telnet4.start()
+        # Reconnect a telnet cluster only when its address, login or enabled
+        # state changed; a new post-login command applies at the next login.
+        for index in self._TELNET_INDICES:
+            prefix = f"telnet{index}_"
+            reconnect = any(
+                getattr(cfg, prefix + key) != getattr(dlg, prefix + key)
+                for key in ("enabled", "host", "port", "callsign")
+            )
+            for key in ("enabled", "host", "port", "callsign", "command"):
+                setattr(cfg, prefix + key, getattr(dlg, prefix + key))
+            if reconnect:
+                self._start_telnet(index)
+            elif index in self._telnet_clusters:
+                self._telnet_clusters[index].command = getattr(cfg, prefix + "command")
 
         # No reconnect needed — this only affects per-spot filtering in _on_telnet_spot.
         cfg.telnet_us_ca_spotters_only = dlg.telnet_us_ca_spotters_only
@@ -2239,18 +2373,7 @@ class DXSpotter:
         cfg.pskr_reshow_secs = dlg.pskr_reshow_secs
         cfg.pskr_no_spot_mins = dlg.pskr_no_spot_mins
         if pskr_changed:
-            if self._mqtt_listener is not None:
-                self._mqtt_listener.stop()
-            self._mqtt_listener = None
-            if cfg.pskr_enabled:
-                assert self.topic is not None
-                self._mqtt_listener = MqttListener(
-                    host=cfg.pskr_host,
-                    port=cfg.pskr_port,
-                    topic=self.topic,
-                    on_spot=self._on_psk_spot,
-                )
-                self._mqtt_listener.start()
+            self._start_pskr()
 
         new_source = dlg.log_source
         new_adif = dlg.adif_path

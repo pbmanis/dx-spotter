@@ -37,6 +37,8 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable
 
+import connection_log
+
 WSPR_LIVE_URL: str = "https://db1.wspr.live/"
 POLL_INTERVAL_S: float = 300.0
 WINDOW_MINUTES: int = 60
@@ -78,11 +80,23 @@ def _slot_time(text: str) -> float:
 
 
 def _query(url: str, query: str) -> bytes:
-    # GET a wspr.live query; OSError on a network error.
-    with urllib.request.urlopen(
-        f"{url}?query={urllib.parse.quote_plus(query)}", timeout=30
-    ) as reply:
-        return reply.read()
+    # GET a wspr.live query; OSError on a network error.  The request (with
+    # the query unencoded, for reading) and the reply go to the Logging
+    # Connections window when it shows WSPR.
+    connection_log.log("WSPR", connection_log.SENT, f"GET {url}\n{query.strip()}")
+    try:
+        with urllib.request.urlopen(
+            f"{url}?query={urllib.parse.quote_plus(query)}", timeout=30
+        ) as reply:
+            body = reply.read()
+    except OSError as exc:
+        connection_log.log("WSPR", connection_log.EVENT, f"error: {exc}")
+        raise
+    if connection_log.is_logging("WSPR"):
+        connection_log.log(
+            "WSPR", connection_log.RECEIVED, body.decode("utf-8", errors="replace")
+        )
+    return body
 
 
 def build_query(callsign: str, window_minutes: int = WINDOW_MINUTES) -> str:

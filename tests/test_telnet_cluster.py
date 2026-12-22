@@ -173,6 +173,13 @@ class TestStripIac:
         # IAC IAC collapses to a single literal 0xFF.
         assert _strip_iac(b"a\xff\xffb") == b"a\xffb"
 
+    def test_removed_sequences_named(self) -> None:
+        # IAC DO TERMINAL-TYPE, IAC AYT, unknown option 99; IAC IAC is text.
+        commands: list[str] = []
+        data = b"a\xff\xfd\x18b\xff\xf6c\xff\xfb\x63\xff\xffd"
+        assert _strip_iac(data, commands) == b"abc\xffd"
+        assert commands == ["DO TERMINAL-TYPE", "AYT", "WILL 99"]
+
 
 # ---------------------------------------------------------------------------
 # Unrecognized-line logging

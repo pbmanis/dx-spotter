@@ -42,6 +42,7 @@ from pyqtgraph.parametertree import Parameter, ParameterTree
 from band_map import BandMap
 from call_grids import DX_GRIDS, is_grid
 from call_info_popup import CallInfoPopup
+from connection_log_window import ConnectionLogWindow
 from get_propagation import (
     SUN_EVENT_WINDOW_MINUTES,
     maidenhead_to_latlon,
@@ -358,6 +359,8 @@ class MainWindow(QMainWindow):
         # ── Spot table ────────────────────────────────────────────────────────
         self._spot_table = SpotTable()
         right_dock.addWidget(self._spot_table)
+        # File → Logging Connections…; made on first use, then reshown
+        self._connection_log_window: ConnectionLogWindow | None = None
         self._build_menus()
         self.new_spot.connect(self._spot_table.add_spot)
         self.call_busy.connect(self._spot_table.dim_call)
@@ -427,6 +430,8 @@ class MainWindow(QMainWindow):
         act_reload.triggered.connect(lambda: self.reload_log_requested.emit())
         act_restart = QAction("Restart", self)
         act_restart.triggered.connect(lambda: self.restart_requested.emit())
+        act_connection_log = QAction("Logging Connections…", self)
+        act_connection_log.triggered.connect(self._show_connection_log)
         act_quit = QAction("Quit", self)
         act_quit.setMenuRole(QAction.MenuRole.QuitRole)
         act_quit.setShortcut(QKeySequence.StandardKey.Quit)
@@ -438,6 +443,8 @@ class MainWindow(QMainWindow):
         file_menu.addAction(act_reload)
         file_menu.addAction(act_restart)
         file_menu.addSeparator()
+        file_menu.addAction(act_connection_log)
+        file_menu.addSeparator()
         file_menu.addAction(act_quit)
         file_menu.addAction(act_preferences)
 
@@ -448,6 +455,14 @@ class MainWindow(QMainWindow):
         mode_menu = menu_bar.addMenu("Mode")
         assert mode_menu is not None
         mode_menu.addAction(act_laptop)
+
+    def _show_connection_log(self) -> None:
+        # Show (or bring forward) the non-modal Logging Connections window.
+        if self._connection_log_window is None:
+            self._connection_log_window = ConnectionLogWindow(self)
+        self._connection_log_window.show()
+        self._connection_log_window.raise_()
+        self._connection_log_window.activateWindow()
 
     # -- parameter tree -------------------------------------------------------
 

@@ -2482,3 +2482,276 @@ Verified: Sphinx build has no new warnings.
 
 FILES CHANGED
   docs/configuration.rst, Claude_edits.txt
+
+
+=============================================================================
+Claude Code Session Notes — DX Spotter
+=============================================================================
+Date: 2026-12-22
+Model: claude-opus-5-5
+
+Cluster reconnect storm (complaint from K1TTT: reconnects "as frequently as
+every 7 seconds"), clean shutdown on every exit, and macOS sleep / wake.
+
+CAUSE
+  TelnetCluster.run() reset its back-off to 5 s whenever _connect_and_run()
+  returned normally, i.e. whenever the TCP connect itself succeeded.  When a
+  node accepted the connection and then closed the session (duplicate login:
+  DX Spotter was running on two computers at once, both as NC3G-3), the loop
+  was 5 s wait + 2 s login-command delay = 7 s, forever.  The exponential
+  back-off only ever applied to failed TCP connects.
+
+CONNECTION RULES (clusters and PSKR)
+  - One connection per source, opened at startup.
+  - Network error (refused, unreachable, timeout, keepalive failure): retry
+    every 5 minutes (telnet_cluster.RECONNECT_DELAY_S,
+    mqtt_listener.RECONNECT_DELAY_S).
+  - Node closes (FIN) or resets (RST) an established cluster session: no
+    retry.  TelnetCluster.dropped_by_server is set and the thread ends; the
+    controller shows a popup (once) with the last lines from the node and
+    buttons Reconnect / Open Settings... / Leave Disconnected.  The label
+    shows "T<n>: 🚫 dropped"; right-clicking it brings the popup back.
+    An RST counts as a node close because a node that closes with our login
+    still unread in its buffer resets the connection (seen in testing).
+  - PSKR broker refuses the connection (CONNACK failure): no retry;
+    MqttListener.refused_reason is set; popup with Reconnect.
+    connect() -> connect_async(), so a missing network at startup is retried
+    instead of raising; stop() now disconnects before loop_stop() so the
+    MQTT DISCONNECT is actually sent.
+  - Settings: a cluster reconnects only when enabled/host/port/callsign
+    change; a command-only change updates TelnetCluster.command (setter) for
+    the next login.
+  - TelnetCluster.stop() sends "bye", waits up to 1 s for the node to close,
+    then shuts the socket down.  A stop during connect no longer logs in.
+  - wspr.live is a 5-minute poll (no persistent connection); unchanged
+    except that it is stopped and listed at exit.
+
+EXIT (every kind)
+  - DXSpotter._close_sources(): closes clusters, PSKR, wspr.live poller and
+    WSJT-X UDP listener; idempotent; returns report lines.
+  - _show_exit_report(): modal popup listing the connections closed; waits
+    for OK on normal and error exits (shown once).
+  - aboutToQuit -> save config/spots, close, report.
+  - sys.excepthook -> print traceback, close, error report (traceback under
+    Show Details), QApplication.exit(1).  (PyQt6 otherwise aborts on an
+    exception in a slot, skipping aboutToQuit.)
+  - SIGINT / SIGTERM -> app.quit() (was SIG_DFL, which skipped cleanup).
+  - atexit backstop -> _close_sources().
+  - SIGKILL / power loss cannot be caught; the OS closes the sockets.
+
+SLEEP / WAKE (macOS, new src/power_events.py)
+  - PowerEventMonitor re-emits NSWorkspaceWillSleepNotification /
+    NSWorkspaceDidWakeNotification as Qt signals (PyObjC).  Inert elsewhere.
+  - Before sleep: clusters (not dropped) and PSKR (not refused) are logged
+    out / disconnected and remembered.  15 s after wake (network rejoin) they
+    are reopened.  wspr.live and WSJT-X are left alone.
+  - New dependency: pyobjc-framework-cocoa (darwin only) via uv add.
+  - dx-spotter.spec: hiddenimports objc, AppKit, Foundation.
+  - build_app.sh: step 2b runs uv sync and verifies PyObjC imports.
+
+REFACTOR
+  - _telnet1.._telnet4 -> self._telnet_clusters: dict[int, TelnetCluster];
+    the four copies of start / settings-restart code -> _start_telnet(),
+    _stop_telnet(); PSKR -> _start_pskr(), _stop_pskr().
+
+Verified: local fake-node tests (drop -> halt, no retry; refused -> 5 min
+retry; stop -> "bye" received; stop during retry wait is immediate); fake
+MQTT broker (refusal -> no retry; unreachable -> no exception); posted
+sleep/wake notifications reach the signals; controller sleep -> wake ->
+exception exit (rc 1, error popup) and normal quit (popup, "bye" sent);
+SIGTERM goes through aboutToQuit.  pytest 117 passed, 1 failed
+(pre-existing SNR-NaN test).  Sphinx: no new warnings.  App bundle NOT
+rebuilt (not requested).
+
+DEFERRED IDEA — cross-computer session check over Tailscale (not built)
+  Problem: DX Spotter on two computers with the same login makes the node
+  drop one of them.  Idea: each instance serves a small status endpoint,
+  bound only to its Tailscale address (100.x), listing its open connections
+  (server, port, login callsign, start time).  Peers are found with
+  "tailscale status --json" or listed in Settings.  Before connecting, an
+  instance asks its peers; if one already holds the same server + login it
+  warns and offers: ask the other computer to disconnect (remote request
+  over the same endpoint, protected by a shared secret in config), use a
+  different SSID, or skip.  A synced shared file (iCloud Drive etc.) was
+  considered and rejected: sync lag and stale entries after a crash.
+
+FILES CHANGED
+  src/telnet_cluster.py, src/mqtt_listener.py, src/dxspotter.py,
+  src/power_events.py (new), dx-spotter.spec, build_app.sh, pyproject.toml,
+  uv.lock, docs/configuration.rst, docs/usage.rst, docs/index.rst,
+  docs/source_layout.rst, docs/api/power_events.rst (new), Claude_edits.txt
+
+
+=============================================================================
+Claude Code Session Notes — DX Spotter
+=============================================================================
+Date: 2026-12-22 (continued)
+Model: claude-opus-5-5
+
+Sleep / wake handling and builds for Windows and Linux.
+
+power_events.py — PowerEventMonitor now has three backends behind the same
+will_sleep / did_wake signals (each deduplicated: one emission per cycle):
+  - macOS:   NSWorkspace notifications via PyObjC (unchanged).
+  - Windows: QAbstractNativeEventFilter on the QApplication reads
+             WM_POWERBROADCAST (PBT_APMSUSPEND / PBT_APMRESUMEAUTOMATIC)
+             with ctypes.wintypes.MSG.  No extra package.  Windows sends the
+             message to every top-level window, hence the deduplication.
+  - Linux:   systemd-logind PrepareForSleep(bool) over the system D-Bus via
+             PyQt6.QtDBus; a logind "delay" inhibitor (Inhibit sleep/delay)
+             is held while awake and released after will_sleep's handlers
+             run, so the system waits (InhibitDelayMaxSec, 5 s default).
+             Re-taken on wake.
+  Inert (start() -> False) when the platform's source is missing.
+
+Builds — one spec for all platforms (dx-spotter.spec):
+  - sys.platform branches: hiddenimports (macOS objc/AppKit/Foundation;
+    Linux PyQt6.QtDBus), excludes (PyQt6.QtDBus on macOS and Windows), EXE
+    icon (.icns macOS, .png on Windows converted by Pillow, none on Linux);
+    BUNDLE (.app) only on macOS.
+  - build_app_linux.sh: pointed at dx-spotter.spec (it referenced a
+    build_linux.spec that did not exist); added uv sync --inexact, a QtDBus
+    check (warning only), and the Natural Earth step the spec needs.
+  - build_app_windows.ps1 (new): uv sync --inexact, CTY download, Natural
+    Earth step, clean, pyinstaller -> dist_windows\DXSpotter\DXSpotter.exe.
+  - build_app.sh: uv sync -> uv sync --inexact (keeps unlocked packages).
+  - .gitignore: build_windows/, dist_windows/.
+
+Open question for the user: pyproject.toml installs PyQt6 everywhere except
+Linux ("pyqt6>=6.11.0; sys_platform != 'linux'"), so on Linux PyQt6 (and
+QtDBus) must come from somewhere else (system package / manual install).
+
+Verified on macOS: real NSWorkspace notifications (with duplicates ->
+one signal each); Windows filter fed synthetic WM_POWERBROADCAST MSG
+structs (sleep, repeat, other message, PBT_APMRESUMESUSPEND, resume,
+repeat -> ['sleep', 'wake']; returns (False, 0)); Linux PrepareForSleep
+slot order (sleep -> release lock; wake -> take lock) with the lock
+stubbed; _start_linux returns False without a system bus; controller and
+pytest (117 passed, 1 pre-existing failure) unchanged; Sphinx no new
+warnings (pyqtSlot excluded in docs/api/power_events.rst).  NOT tested on
+real Windows or Linux systems, and no build was run.
+
+FILES CHANGED
+  src/power_events.py, dx-spotter.spec, build_app.sh, build_app_linux.sh,
+  build_app_windows.ps1 (new), .gitignore, README.md, docs/usage.rst,
+  docs/configuration.rst, docs/index.rst, docs/source_layout.rst,
+  docs/api/power_events.rst, Claude_edits.txt
+
+
+=============================================================================
+Claude Code Session Notes — DX Spotter
+=============================================================================
+Date: 2026-12-22 (continued)
+Model: claude-opus-5-5
+
+File → Logging Connections… (debugging window for connection traffic).
+
+  - src/connection_log.py (new, no Qt): the traffic tap.  Sources call
+    log(source, direction, text) with direction SENT / RECEIVED / EVENT;
+    only the one source selected in the window (start(source, sink)) is
+    forwarded, so other sources pay one string comparison.  is_logging()
+    lets a source skip formatting work.  SOURCES = PSKR, T1-T4, WSPR,
+    WSJT-X, Rig.
+  - src/connection_log_window.py (new): non-modal ConnectionLogWindow —
+    connection drop-down, read-only dark QPlainTextEdit (20,000-line cap),
+    Copy (all text to clipboard) / Clear / Exit.  Lines stamped UTC
+    HH:MM:SS.mmmZ; sent ">>" red, received "<<" white, events "--" gray;
+    control characters shown as \xNN.  Lines cross threads via a queued
+    pyqtSignal.  hideEvent (Exit, close box, Escape) stops logging;
+    showEvent resumes the selected source; text kept until Clear.
+  - main_window.py: File menu item "Logging Connections…" (between Restart
+    and Quit); window created on first use and reshown after.
+  - Hooks:
+      telnet_cluster.py — events (connecting, connected, network error,
+        retry, closed by node, session ended); sent login, command,
+        keepalive and bye (new _send_line); every received line.
+      mqtt_listener.py — paho on_log ("Sending X" -> sent, "Received X" ->
+        received, others -> event; Received PUBLISH skipped) and each
+        message's topic + payload; connect / disconnect events.
+      wspr_live.py — _query logs the GET (query unencoded), the reply body,
+        and errors (re-raised).
+      wsjtx_listener.py — one line per datagram in and out: type name,
+        size, peer, printable text runs of the payload.
+      rigctld_client.py, commander_client.py — commands, replies, errors
+        (re-raised; behavior unchanged).
+  - Fixed during testing: the "<<" marker was not HTML-escaped, so Qt
+    swallowed every received line.
+
+Verified (offscreen): telnet session to a fake node (login, command,
+spots, bye, bell shown as \x07; T2 traffic does not leak into the T1
+view); fake MQTT broker (CONNECT/CONNACK/SUBSCRIBE/SUBACK/PUBLISH/
+DISCONNECT); WSPR error; WSJT-X heartbeat; rigctld error; Copy, Clear,
+close stops logging, reopen resumes; MainWindow File menu item opens one
+non-modal instance.  pytest 117 passed, 1 pre-existing failure; Sphinx no
+new warnings.  The PyInstaller spec needs no change (plain imports).
+
+FILES CHANGED
+  src/connection_log.py (new), src/connection_log_window.py (new),
+  src/main_window.py, src/telnet_cluster.py, src/mqtt_listener.py,
+  src/wspr_live.py, src/wsjtx_listener.py, src/rigctld_client.py,
+  src/commander_client.py, docs/usage.rst, docs/index.rst,
+  docs/source_layout.rst, docs/api/connection_log.rst (new),
+  docs/api/connection_log_window.rst (new), Claude_edits.txt
+
+----------------------------------------------------------------------
+2026-12-22  Logging Connections: show sent lines from before the window opened
+
+PROBLEM
+  The window seemed to show only received text.  Sent lines were drawn in
+  red correctly, but almost all sending happens when a session opens (the
+  cluster login and priming command at startup), before the window is
+  opened.  An established cluster session sends nothing more unless the
+  node is silent for 2 minutes (keepalive); PSKR sends one PINGREQ a minute,
+  buried among the PUBLISH messages.
+
+CHANGE
+  - connection_log.py: sent lines and events (low volume) are kept at all
+    times in a per-source history (HISTORY_LINES = 200).  start() returns
+    that history; the sink now also receives the line's unix time.  A lock
+    keeps the history snapshot and live lines from overlapping.  Received
+    text is still dropped with one string comparison when not being logged.
+  - connection_log_window.py: on starting a source, shows the history it has
+    not shown yet (original time stamps) under an "earlier sent lines and
+    events" heading; _shown_until per source stops a reopen repeating it.
+  - mqtt_listener.py: paho "Sending ..." lines and events always logged.
+  - wsjtx_listener.py: sent datagrams always logged.
+  - docs/usage.rst: Logging connections section updated.
+
+Verified (offscreen): fake node session logged in before the window opened;
+on opening, the window showed connecting / connected / >> NC3G-1 /
+>> sh/dx/5, then live lines; reopening did not repeat them.  PSKR PINGREQ
+reaches the history without the window.  pytest 117 passed, 1 pre-existing
+failure; Sphinx no new warnings.
+
+----------------------------------------------------------------------
+2026-12-22  Telnet drop diagnostics (K1TTT session closed after ~7 min)
+
+OBSERVED
+  K1TTT (T3) closed a session 6 min 50 s after our last line (sh/dx/50),
+  with spots still arriving and no parting line; W3LPL, W4MYA, ND4X stable.
+  Leading hypothesis: a node idle timeout that counts only user input; our
+  keepalive is sent only after 120 s with nothing *received*, so on a busy
+  node we never send anything after login.  Not yet confirmed.
+
+CHANGE (logging only; no change to what is sent)
+  - telnet_cluster.py:
+      _strip_iac(data, commands=None) optionally names each IAC sequence
+        removed (_TELNET_COMMANDS / _TELNET_OPTIONS); each is logged as an
+        event "telnet IAC DO TERMINAL-TYPE", "telnet IAC AYT", ...
+      On a close, text left in the buffer without a newline is logged as an
+        event "unfinished text from the node: ..." (kept in the history).
+      The drop event now says "normal close" or "connection reset" and the
+        seconds since our last line (new _last_sent_time, set in _send_line).
+      "centre" -> "center" in _infer_mode_from_freq.
+  - tests/test_telnet_cluster.py: test_removed_sequences_named.
+  - docs/usage.rst: Logging connections, T1 ... T4 entry.
+
+DEFERRED (user: hold off)
+  Keepalive based on time since our last *sent* line (e.g. a blank line
+  every 4 min) to satisfy an idle timeout.  Decide after the next K1TTT drop
+  is logged with the new diagnostics.
+
+Verified with a local fake node only (no real cluster contacted): IAC DO
+TERMINAL-TYPE / WILL ECHO / AYT logged; parting text without newline shown;
+normal close and SO_LINGER-0 reset each reported correctly.  pytest 118
+passed, 1 pre-existing failure.

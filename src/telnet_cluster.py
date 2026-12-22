@@ -48,6 +48,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 
+import connection_log
 import error_log
 
 # Standard format: "DX de <spotter>: <freq> <dx_call> <comment>"
@@ -176,6 +177,14 @@ _SSB_SEGMENTS: tuple[tuple[float, float], ...] = (
 # tooltip (see TelnetCluster.recent_lines)
 _RECENT_LINE_COUNT: int = 16
 
+# Seconds to wait after a lost connection (network error) before trying again.
+# Cluster operators object to frequent reconnects, so this is deliberately long.
+RECONNECT_DELAY_S: float = 300.0
+
+# Seconds stop() waits for the node to close the session after "bye" before
+# the socket is shut down from this side.
+_BYE_TIMEOUT_S: float = 1.0
+
 # A session shorter than this (e.g. a node dropping a duplicate login right
 # after it) does not reset the reconnect back-off, so such a node is not
 # reconnected to every few seconds.
@@ -187,8 +196,8 @@ SpotCallback = Callable[[dict], None]
 
 def _infer_mode_from_freq(freq_khz: float) -> str:
     # Return likely mode at freq_khz: FT8/4/2 by channel, CW or SSB by sub-band.
-    for centre, mode in _FT_FREQS:
-        if abs(freq_khz - centre) <= 1.0:
+    for center, mode in _FT_FREQS:
+        if abs(freq_khz - center) <= 1.0:
             return mode
     for lo, hi in _CW_SEGMENTS:
         if lo <= freq_khz <= hi:
@@ -199,19 +208,63 @@ def _infer_mode_from_freq(freq_khz: float) -> str:
     return "CW"  # fallback for unrecognized sub-bands
 
 
-def _strip_iac(data: bytes) -> bytes:
+# Telnet command and option names, for logging the IAC sequences a node sends
+_TELNET_COMMANDS: dict[int, str] = {
+    0xF0: "SE",
+    0xF1: "NOP",
+    0xF2: "DM",
+    0xF3: "BRK",
+    0xF4: "IP",
+    0xF5: "AO",
+    0xF6: "AYT",
+    0xF7: "EC",
+    0xF8: "EL",
+    0xF9: "GA",
+    0xFA: "SB",
+    0xFB: "WILL",
+    0xFC: "WONT",
+    0xFD: "DO",
+    0xFE: "DONT",
+}
+_TELNET_OPTIONS: dict[int, str] = {
+    0: "BINARY",
+    1: "ECHO",
+    3: "SUPPRESS-GO-AHEAD",
+    5: "STATUS",
+    6: "TIMING-MARK",
+    24: "TERMINAL-TYPE",
+    31: "NAWS",
+    32: "TERMINAL-SPEED",
+    33: "LFLOW",
+    34: "LINEMODE",
+    39: "NEW-ENVIRON",
+}
+
+
+def _strip_iac(data: bytes, commands: list[str] | None = None) -> bytes:
     # Remove telnet IAC option negotiation sequences from raw socket bytes.
+    # When a list is given, a readable name of each sequence removed (e.g.
+    # "DO TERMINAL-TYPE") is appended to it.
     result = bytearray()
     i = 0
     while i < len(data):
         if data[i] == 0xFF:  # IAC
             if i + 1 < len(data):
-                if data[i + 1] == 0xFF:  # escaped literal 0xFF
+                verb = data[i + 1]
+                name = _TELNET_COMMANDS.get(verb, f"0x{verb:02X}")
+                if verb == 0xFF:  # escaped literal 0xFF
                     result.append(0xFF)
                     i += 2
-                elif data[i + 1] in (0xFB, 0xFC, 0xFD, 0xFE):  # 3-byte option
+                elif verb in (0xFB, 0xFC, 0xFD, 0xFE):  # 3-byte option
+                    if commands is not None:
+                        option = data[i + 2] if i + 2 < len(data) else -1
+                        commands.append(
+                            f"{name} {_TELNET_OPTIONS.get(option, str(option))}"
+                        )
                     i += 3
                 else:
+                    if commands is not None:
+                        commands.append(name)
                     i += 2
             else:
                 i += 1
@@ -229,8 +282,20 @@ class TelnetCluster(threading.Thread):
     matching spots are forwarded to the :class:`~telnet_cluster.SpotCallback`
     supplied at construction.
 
-    The thread reconnects automatically on connection loss using exponential
-    back-off up to 60 seconds between attempts.
+    One session is opened when the thread starts.  How a lost session is
+    handled depends on who ended it:
+
+    * **Network error** (reset, timeout, host unreachable, failed keepalive):
+      the thread waits :data:`RECONNECT_DELAY_S` (5 minutes) and tries again,
+      repeating at that interval until it connects or is stopped.
+    * **Closed or reset by the node** once the session is open: the thread
+      does not reconnect.  It ends with
+      :attr:`dropped_by_server` set, so the GUI can tell the user.  A node
+      usually does this when the same login is already in use elsewhere
+      (e.g. DX Spotter running on a second computer), when it rejects the
+      login, or when it restarts.
+
+    :meth:`stop` sends ``bye`` so the node ends the session cleanly.
 
     Parameters
     ----------
@@ -293,6 +358,12 @@ class TelnetCluster(threading.Thread):
         self._stop_event = threading.Event()
         self._sock: socket.socket | None = None
         self._connected: bool = False
+        # Set by stop() before "bye", so the node's reply (closing the
+        # session) is not mistaken for a server-side drop
+        self._stopping: bool = False
+        self._dropped_by_server: bool = False
+        self._retry_time: float = 0.0  # unix time of the next attempt; 0 if none
+        self._last_sent_time: float = 0.0  # unix time of the last line sent
         # (unix_time, line) pairs; appended by this thread, read by the GUI
         self._recent_lines: deque[tuple[float, str]] = deque(maxlen=_RECENT_LINE_COUNT)
         self._recent_lock = threading.Lock()
@@ -316,6 +387,16 @@ class TelnetCluster(threading.Thread):
         return self._connected
 
     @property
+    def dropped_by_server(self) -> bool:
+        """``True`` when the node closed the session; the thread has ended."""
+        return self._dropped_by_server
+
+    @property
+    def retry_time(self) -> float:
+        """Unix time of the next connection attempt, or ``0.0`` if none is pending."""
+        return self._retry_time
+
+    @property
     def host(self) -> str:
         """Hostname or IP address of the cluster node."""
         return self._host
@@ -332,8 +413,16 @@ class TelnetCluster(threading.Thread):
 
     @property
     def command(self) -> str:
-        """Command sent after login (e.g. ``'sh/dx/50'``); empty if none."""
+        """Command sent after login (e.g. ``'sh/dx/50'``); empty if none.
+
+        Setting it changes the command for the next login without
+        reconnecting.
+        """
         return self._command
+
+    @command.setter
+    def command(self, value: str) -> None:
+        self._command = value.strip()
 
     def recent_lines(self) -> list[tuple[float, str]]:
         """Return the most recent lines received from the node.
@@ -351,35 +440,42 @@ class TelnetCluster(threading.Thread):
             return list(self._recent_lines)
 
     def stop(self) -> None:
-        """Signal the thread to stop and disconnect immediately.
+        """Log out of the node, close the session, and end the thread.
 
-        Sets the stop flag and closes the active socket so any blocked
-        ``recv()`` call raises :class:`OSError` and the thread exits without
-        waiting for the 120-second receive timeout.
+        Sends ``bye`` and gives the node up to ``_BYE_TIMEOUT_S`` to close
+        the session, then shuts the socket down from this side.  Blocks for
+        at most that long; call from the main thread.  Safe to call more than
+        once, and on a thread that has already ended.
         """
-        self._stop_event.set()
+        self._stopping = True
         sock = self._sock
         if sock is not None:
+            try:
+                self._send_line(sock, "bye")
+            except OSError:
+                pass
+        self._stop_event.set()
+        if sock is not None:
+            if self.is_alive():
+                self.join(_BYE_TIMEOUT_S)
             try:
                 sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
 
     def run(self) -> None:
-        """Main loop: connect, receive spots, reconnect on failure."""
-        delay = 5.0
+        """Main loop: connect and receive spots; retry after network errors."""
         while not self._stop_event.is_set():
             try:
                 started: float = time.monotonic()
                 self._connect_and_run()
-                if time.monotonic() - started >= _STABLE_SESSION_S:
-                    delay = 5.0
             except OSError as exc:
                 if not self._stop_event.is_set():
                     message: str = (
                         f"Telnet cluster {self._index} "
                         f"({self._host}:{self._port}): {exc}"
                     )
+                    self._log(connection_log.EVENT, f"network error: {exc}")
                     print(message)
                     error_log.log_event(message)
             except Exception as exc:
@@ -388,23 +484,49 @@ class TelnetCluster(threading.Thread):
                     error_log.log_exception(
                         f"Telnet cluster {self._index} ({self._host}:{self._port})"
                     )
-            if not self._stop_event.is_set():
-                self._stop_event.wait(delay)
-                delay = min(delay * 2, 60.0)
+                    self._log(connection_log.EVENT, f"unexpected error: {exc}")
+            if self._dropped_by_server or self._stop_event.is_set():
+                break
+            print(
+                f"Telnet cluster {self._index}: retrying in "
+                f"{RECONNECT_DELAY_S / 60:.0f} min"
+            )
+            self._log(
+                connection_log.EVENT, f"retrying in {RECONNECT_DELAY_S / 60:.0f} min"
+            )
+            self._retry_time = time.time() + RECONNECT_DELAY_S
+            self._stop_event.wait(RECONNECT_DELAY_S)
+            self._retry_time = 0.0
+        self._log(connection_log.EVENT, "session ended")
+
+    def _log(self, direction: str, text: str) -> None:
+        # Report traffic to the Logging Connections window (when it shows this
+        # cluster).
+        connection_log.log(f"T{self._index}", direction, text)
+
+    def _send_line(self, sock: socket.socket, text: str) -> None:
+        # Send one line (CR LF appended) and log it.
+        sock.sendall((text + "\r\n").encode("ascii"))
+        self._last_sent_time = time.time()
+        self._log(connection_log.SENT, text)
 
     def _connect_and_run(self) -> None:
         # Open TCP connection, log in with callsign, and stream spot lines.
         print(f"Telnet cluster {self._index}: connecting to {self._host}:{self._port}")
+        self._log(connection_log.EVENT, f"connecting to {self._host}:{self._port}")
         with socket.create_connection((self._host, self._port), timeout=15.0) as sock:
             self._sock = sock
             try:
+                if self._stop_event.is_set():
+                    return  # stopped while connecting: do not log in
                 print(
                     f"Telnet cluster {self._index}: connected, "
                     f"logging in as {self._callsign}"
                 )
                 self._connected = True
+                self._log(connection_log.EVENT, "connected")
                 sock.settimeout(120.0)
-                sock.sendall((self._callsign + "\r\n").encode("ascii"))
+                self._send_line(sock, self._callsign)
                 if self._command:
                     # Give the node a moment to process the login before the
                     # priming command (e.g. sh/dx) so it is not swallowed.
@@ -414,22 +536,44 @@ class TelnetCluster(threading.Thread):
                             f"Telnet cluster {self._index}: "
                             f"sending command {self._command!r}"
                         )
-                        sock.sendall((self._command + "\r\n").encode("ascii"))
+                        self._send_line(sock, self._command)
                 buf = b""
                 while not self._stop_event.is_set():
+                    close_kind = "normal close"
                     try:
                         chunk = sock.recv(4096)
                     except TimeoutError:
-                        # Send keepalive to detect stale connections
-                        try:
-                            sock.sendall(b"\r\n")
-                        except OSError:
-                            break
+                        # Keepalive to detect a stale connection; a failure
+                        # raises OSError, which run() treats as a network error
+                        self._send_line(sock, "")
                         continue
+                    except ConnectionResetError:
+                        # A node that closes the session with our input still
+                        # unread (e.g. the login) resets it instead of closing
+                        # normally; either way the node ended the session.
+                        chunk = b""
+                        close_kind = "connection reset"
                     if not chunk:
-                        print(
-                            f"Telnet cluster {self._index}: connection closed by server"
-                        )
+                        if buf:
+                            # The node's last text, if it had no newline
+                            # (e.g. a parting message), is otherwise lost
+                            self._log(
+                                connection_log.EVENT,
+                                "unfinished text from the node: "
+                                + buf.decode("ascii", errors="replace"),
+                            )
+                        if not self._stopping:
+                            self._dropped_by_server = True
+                            print(
+                                f"Telnet cluster {self._index}: session closed by "
+                                f"the node; not reconnecting"
+                            )
+                            self._log(
+                                connection_log.EVENT,
+                                f"session closed by the node ({close_kind}, "
+                                f"{time.time() - self._last_sent_time:.0f} s "
+                                f"after our last line); not reconnecting",
+                            )
                         # The node's last lines usually say why (e.g. a
                         # duplicate login or an unknown callsign)
                         last: str = " | ".join(
@@ -441,11 +585,15 @@ class TelnetCluster(threading.Thread):
                             f"last lines: {last}"
                         )
                         break
-                    buf += _strip_iac(chunk)
+                    iac_commands: list[str] = []
+                    buf += _strip_iac(chunk, iac_commands)
+                    for iac in iac_commands:
+                        self._log(connection_log.EVENT, f"telnet IAC {iac}")
                     while b"\n" in buf:
                         line_bytes, buf = buf.split(b"\n", 1)
                         line = line_bytes.decode("ascii", errors="replace").rstrip("\r")
                         if line:
+                            self._log(connection_log.RECEIVED, line)
                             with self._recent_lock:
                                 self._recent_lines.append((time.time(), line))
                             self._process_line(line, host_index=self._index)

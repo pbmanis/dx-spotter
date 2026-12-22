@@ -31,10 +31,13 @@ The project is licensed under the MIT License.
    api/browser_tabs
    api/call_info_popup
    api/commander_client
+   api/connection_log
+   api/connection_log_window
    api/dxspotter
    api/lotw_users
    api/main_window
    api/mqtt_listener
+   api/power_events
    api/qrz_lookup
    api/settings_dialog
    api/spot_window
@@ -143,7 +146,7 @@ Quick start
    # Run with options: callsign, band, mode, WSJT-X listener
    uv run python src/dxspotter.py --call W1XYZ --band 20m --mode FC --wsjt
 
-For macOS, an app bundle can also be built (``./build_app.sh``) and started from the Applications folder.
+For macOS, an app bundle can also be built (``./build_app.sh``) and started from the Applications folder; Windows and Linux builds use ``build_app_windows.ps1`` and ``build_app_linux.sh``.
 
 See :doc:`usage` for full installation instructions and command-line options.
 

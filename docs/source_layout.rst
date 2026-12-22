@@ -11,6 +11,8 @@ Source Layout
      call_info_popup.py       — DX Call right-click popup: QRZ record, LoTW status
      callsign_corrections.py  — Corrections to pyhamtools DXCC lookups; home call
      commander_client.py      — DX Lab Commander TCP/IP rig control client
+     connection_log.py        — Traffic tap for the Logging Connections window
+     connection_log_window.py — Logging Connections window (File menu)
      cty_cache.py             — Cached CTY country file (cty.plist)
      dxspotter.py             — Main controller; spot sources and wiring; entry point
      fcc_db.py                — FCC amateur callsign database (locations, licensees)
@@ -20,6 +22,7 @@ Source Layout
      lotw_users.py            — Cached ARRL LoTW user list; last upload dates
      main_window.py           — Qt main window (docks, parameter tree, menus, signals)
      mqtt_listener.py         — PSK Reporter MQTT listener and spot parser
+     power_events.py          — Sleep / wake notifications (macOS, Windows, Linux)
      propagation_gui.py       — Stand-alone grayline propagation GUI
      qrz_lookup.py            — QRZ.com XML lookups; QRZ password in the keychain
      rigctld_client.py        — Hamlib rigctld network rig control client

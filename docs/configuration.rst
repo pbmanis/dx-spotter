@@ -120,6 +120,8 @@ Communication tab (rig control)
 The backend's host (normally ``127.0.0.1``) is set only in the configuration
 file (``commander_host``, ``rigctld_host``).
 
+.. _dx-cluster-tab:
+
 DX Cluster tab
 ~~~~~~~~~~~~~~
 
@@ -140,6 +142,30 @@ DX Cluster tab
   in as ``NC3G-3``); a callsign you enter with an SSID is used as is.
 * **Login cmd** — optional command sent after login, e.g. ``sh/dx/50`` to
   fill the table with recent spots.
+
+Changing a cluster's **Enable**, **Host**, **Port** or **Callsign** closes
+that session and opens a new one.  Changing only **Login cmd** does not
+reconnect; the new command is sent at the next login.
+
+**Connections and reconnection.**  Cluster operators object to clients that
+reconnect often, so DX Spotter opens one session per cluster at startup and
+keeps it:
+
+* If the connection is lost through a network error (no route, reset by the
+  network, keepalive failure), DX Spotter tries again every 5 minutes.
+* If the *node* closes the session, DX Spotter does not reconnect.  The
+  label shows ``T3: 🚫 dropped`` and a popup explains what happened, with
+  the last lines the node sent.  A node usually does this when the same login
+  is already in use — most often DX Spotter running on a second computer —
+  or when it rejects the login or is restarting.  Close the other session or
+  change the callsign (e.g. a different ``-SSID``), then choose
+  **Reconnect** (or right-click the label later to bring the popup back).
+* On quit, DX Spotter logs out of each node with ``bye``.  It also logs out
+  before the computer sleeps and reconnects about 15 seconds after it wakes
+  (macOS, Windows, and Linux with systemd).
+
+PSK Reporter follows the same rules: one connection, a retry every 5 minutes
+after a lost connection, and no retry if the broker refuses the connection.
 
 Databases tab
 ~~~~~~~~~~~~~

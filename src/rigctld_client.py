@@ -33,6 +33,8 @@ import socket
 import time
 from dataclasses import dataclass, field
 
+import connection_log
+
 
 _DEFAULT_HOST: str = '127.0.0.1'
 _DEFAULT_PORT: int = 4532   # Hamlib rigctld standard default
@@ -169,26 +171,33 @@ class RigctldClient:
         the timeout budget is exhausted.
         """
         buf = b''
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.settimeout(self.timeout)
-            s.connect((self.host, self.port))
-            s.sendall((command + '\n').encode('utf-8'))
-            deadline = time.monotonic() + self.timeout
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                s.settimeout(remaining)
-                try:
-                    chunk = s.recv(1024)
-                    if not chunk:
-                        break          # rigctld closed the connection
-                    buf += chunk
-                    if b'RPRT' in buf or buf.endswith(b'\n'):
+        connection_log.log("Rig", connection_log.SENT, f"rigctld: {command}")
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.settimeout(self.timeout)
+                s.connect((self.host, self.port))
+                s.sendall((command + '\n').encode('utf-8'))
+                deadline = time.monotonic() + self.timeout
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
                         break
-                except socket.timeout:
-                    break
+                    s.settimeout(remaining)
+                    try:
+                        chunk = s.recv(1024)
+                        if not chunk:
+                            break          # rigctld closed the connection
+                        buf += chunk
+                        if b'RPRT' in buf or buf.endswith(b'\n'):
+                            break
+                    except socket.timeout:
+                        break
+        except OSError as exc:
+            connection_log.log("Rig", connection_log.EVENT,
+                               f"rigctld {self.host}:{self.port}: {exc}")
+            raise
         response = buf.decode('utf-8', errors='replace').strip()
+        connection_log.log("Rig", connection_log.RECEIVED, f"rigctld: {response}")
         if self.verbose:
             print(f"  [CMD]  {command!r}")
             print(f"  [RESP] {response!r}")

@@ -54,6 +54,8 @@ import threading
 import time
 from typing import Callable
 
+import connection_log
+
 
 _CALL_RE = re.compile(r'^[A-Z0-9]{1,3}\d[A-Z0-9]{0,3}[A-Z](?:/[A-Z0-9]+)?$')
 _GRID_RE = re.compile(r'^[A-R]{2}\d{2}([a-x]{2})?$', re.IGNORECASE)
@@ -73,6 +75,11 @@ def _packet_type(data: bytes) -> int:
     if len(data) < 12 or struct.unpack('>I', data[:4])[0] != 0xADBCCBDA:
         return -1
     return struct.unpack('>I', data[8:12])[0]
+
+
+# Runs of printable ASCII in a datagram (call signs, messages, mode, ...),
+# shown in the Logging Connections window in place of the binary payload
+_PRINTABLE_RE = re.compile(rb'[\x20-\x7e]{3,}')
 
 
 def _looks_like_grid(s: str) -> bool:
@@ -392,6 +399,8 @@ class WsjtxListener:
                 try:
                     data, addr = recv_sock.recvfrom(65536)
                     pkts_rx += 1
+                    if connection_log.is_logging('WSJT-X'):
+                        self._log_packet(connection_log.RECEIVED, data, addr)
                     if (self._wsjt_host is None
                             and _packet_type(data) in self._WSJT_OWN_TYPES):
                         self._wsjt_host     = addr[0]
@@ -445,6 +454,26 @@ class WsjtxListener:
         # port (2237).  Commands back to WSJT-X must go TO that source port —
         # NOT to our listen port which our own recv_sock would swallow.
         self._send_sock.sendto(data, (self._wsjt_host, self._wsjt_src_port))
+        # Always logged: connection_log keeps sent packets as history
+        self._log_packet(
+            connection_log.SENT, data, (self._wsjt_host, self._wsjt_src_port)
+        )
+
+    def _log_packet(self, direction: str, data: bytes, addr: tuple[str, int]) -> None:
+        # One line per datagram for the Logging Connections window: message
+        # type, size, peer, and the readable text fields of the payload.
+        mtype = _packet_type(data)
+        name = (self._MSG_NAMES.get(mtype, f'type{mtype}') if mtype >= 0
+                else 'non-WSJT-X')
+        peer = 'to' if direction == connection_log.SENT else 'from'
+        fields = ' | '.join(
+            run.decode('ascii') for run in _PRINTABLE_RE.findall(data[12:])
+        )
+        connection_log.log(
+            'WSJT-X',
+            direction,
+            f'{name} ({len(data)} B) {peer} {addr[0]}:{addr[1]}  {fields}',
+        )
 
     def _send_heartbeat(self) -> None:
         """Register this client with WSJT-X (type 0 — Heartbeat)."""

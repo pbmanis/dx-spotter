@@ -22,7 +22,7 @@ The changes from the original:
  - Reads an adif log file to look for prior contacts/dxcc's. It can also directly read a RumlogNG file on a Mac.
  - Has filtering on spots as well as a comparision with the current log file to help identify new entities, or 5B-DXCC entities. A special mode also filters just for 6M DXCC.
  - Uses uv to build a local environment.
- - A shell script allows the program to be built as an application (currently, only for Mac OSX; however it should not be hard to make an exe for Windows). 
+ - Build scripts create a standalone application with PyInstaller: `build_app.sh` (macOS .app), `build_app_windows.ps1` (Windows .exe) and `build_app_linux.sh` (Linux), all from `dx-spotter.spec`. Build on the target system. 
  - A settings file, config.toml, lives in ~/Library/Application Support/DXSpotter (in mac OSX). This editable file holds the current program state, as well as some parameters that do not often change (WSJT-X address/port; location, where to find the log file). A settings dialog allows the file to be changed without manually editing it.
 
 
@@ -53,6 +53,10 @@ You can download cty plist from https://www.country-files.com/cty/cty.plist and 
 
 # History
 
+0.4.4.0 : 2026-12-22.
+
+* fix connection issues (reconnecting).
+  
 0.4.3.0 : 2026-12-07.
 
 * Add popup for QRZ info (right click call). QRZ login information in Settings.

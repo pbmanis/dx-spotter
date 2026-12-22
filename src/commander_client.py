@@ -39,6 +39,8 @@ import socket
 import time
 from dataclasses import dataclass, field
 
+import connection_log
+
 
 _DEFAULT_HOST: str = '127.0.0.1'
 _DEFAULT_PORT: int = 52002   # Commander's documented default (base port + 2)
@@ -210,27 +212,34 @@ class CommanderClient:
         response, so an empty ``recv`` is the reliable end-of-response signal.
         """
         buf = b''
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.settimeout(self.timeout)
-            s.connect((self.host, self.port))
-            s.sendall(command.encode('utf-8'))
-            # Start recv deadline only now, after connect+send are done.
-            deadline = time.monotonic() + self.timeout
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                s.settimeout(remaining)
-                try:
-                    chunk = s.recv(1024)
-                    if not chunk:
-                        break          # Commander closed connection
-                    buf += chunk
-                    if b'>' in buf:   # at least one complete ADIF field received
+        connection_log.log("Rig", connection_log.SENT, f"Commander: {command}")
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.settimeout(self.timeout)
+                s.connect((self.host, self.port))
+                s.sendall(command.encode('utf-8'))
+                # Start recv deadline only now, after connect+send are done.
+                deadline = time.monotonic() + self.timeout
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
                         break
-                except socket.timeout:
-                    break
+                    s.settimeout(remaining)
+                    try:
+                        chunk = s.recv(1024)
+                        if not chunk:
+                            break          # Commander closed connection
+                        buf += chunk
+                        if b'>' in buf:   # at least one complete ADIF field received
+                            break
+                    except socket.timeout:
+                        break
+        except OSError as exc:
+            connection_log.log("Rig", connection_log.EVENT,
+                               f"Commander {self.host}:{self.port}: {exc}")
+            raise
         response = buf.decode('utf-8', errors='replace').strip()
+        connection_log.log("Rig", connection_log.RECEIVED, f"Commander: {response}")
         if self.verbose:
             print(f"  [CMD]  {command!r}")
             print(f"  [RESP] {response!r}")
@@ -247,10 +256,16 @@ class CommanderClient:
 
     def _send(self, command: str) -> None:
         """Send a fire-and-forget command (no response expected from Commander)."""
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.settimeout(self.timeout)
-            s.connect((self.host, self.port))
-            s.sendall(command.encode('utf-8'))
+        connection_log.log("Rig", connection_log.SENT, f"Commander: {command}")
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.settimeout(self.timeout)
+                s.connect((self.host, self.port))
+                s.sendall(command.encode('utf-8'))
+        except OSError as exc:
+            connection_log.log("Rig", connection_log.EVENT,
+                               f"Commander {self.host}:{self.port}: {exc}")
+            raise
 
     @staticmethod
     def _build(cmd_name: str, params: dict[str, str]) -> str:

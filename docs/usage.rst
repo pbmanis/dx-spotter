@@ -121,17 +121,38 @@ saved configuration for this session (see :doc:`configuration`).
    Use this CTY plist file for callsign-to-country lookup instead of the
    cached copy (see `Country lookup file (CTY)`_).
 
-macOS .app bundle
------------------
+Standalone application builds
+-----------------------------
 
-A standalone macOS application bundle can be built with PyInstaller:
+A standalone application can be built with PyInstaller on each platform
+(PyInstaller does not cross-compile, so build on the target system).  All
+three scripts use the same spec file, ``dx-spotter.spec``:
 
-.. code-block:: bash
+.. list-table::
+   :header-rows: 1
+   :widths: 12 38 50
 
-   ./build_app.sh
+   * - Platform
+     - Command (from the project root)
+     - Result
+   * - macOS
+     - ``./build_app.sh``
+     - ``dist/DXSpotter.app``
+   * - Windows
+     - ``.\build_app_windows.ps1`` (PowerShell)
+     - ``dist_windows\DXSpotter\DXSpotter.exe``
+   * - Linux
+     - ``./build_app_linux.sh``
+     - ``dist_linux/DXSpotter/DXSpotter``
 
-The application is placed in ``dist/``.  When launched as an app bundle,
-macOS passes a ``-psn_XXXXXXXX`` argument, which DX Spotter ignores.
+When launched as an app bundle, macOS passes a ``-psn_XXXXXXXX`` argument,
+which DX Spotter ignores.
+
+The sleep / wake handling (see :ref:`dx-cluster-tab`) needs PyObjC on macOS
+(installed by ``uv sync``), nothing extra on Windows, and ``PyQt6.QtDBus``
+with systemd-logind on Linux; ``build_app_linux.sh`` warns if QtDBus is
+missing.  Without it the application still runs, but does not log out of the
+clusters before the computer sleeps.
 
 User interface walkthrough
 --------------------------
@@ -147,8 +168,9 @@ Window layout
 **Menus**
    * **File** — **Reload Log** (re-read the log and recolor the spots),
      **Restart** (clear all spots, SNR history and report counts, and
-     resubscribe to PSK Reporter), **Quit** (saves the configuration and
-     the current spots).
+     resubscribe to PSK Reporter), **Logging Connections…** (see
+     `Logging connections`_), **Quit** (saves the configuration and the
+     current spots).
    * **Preferences…** (⌘, on macOS) — the Settings dialog; see
      :doc:`configuration`.
    * **Mode** — **Laptop Mode** shows only the essential columns (DX Call,
@@ -196,16 +218,62 @@ Right: **T1 … T4** (DX clusters), **PSKR** (PSK Reporter) and **WSJT-X**.
 Each shows 🌐 when connected, 📡 while connecting and 🚫 when disconnected
 or disabled:
 
-* **T1 … T4** — green when connected, orange while connecting or
-  reconnecting, gray when disabled.  Right-click a label for the cluster's
-  address, login, state, login command and the latest lines received.
+* **T1 … T4** — green when connected, orange while connecting or waiting
+  to retry (every 5 minutes after a lost connection), orange ``🚫 dropped``
+  when the node closed the session (not retried; see
+  :ref:`dx-cluster-tab`), gray when disabled.  Right-click a
+  label for the cluster's address, login, state, login command and the latest
+  lines received, or, for a dropped session, the popup that offers to
+  reconnect.
 * **PSKR** — green when connected and messages are arriving; yellow
   ("no data") when connected but nothing has arrived for **No-spot warning
-  after** minutes (a stalled feed); gray when disconnected or disabled.
+  after** minutes (a stalled feed); orange ``🚫 refused`` when the broker
+  refused the connection; gray when disconnected or disabled.
 * **WSJT-X :port** — green when heartbeats and decodes are arriving; yellow
   when heartbeats arrive but no decodes for **No-decode warning after**
   minutes (WSJT-X is running but hears nothing); red ("no signal") when no
   heartbeat for 45 s; gray (📡) until the first heartbeat.
+
+Logging connections
+~~~~~~~~~~~~~~~~~~~
+
+**File → Logging Connections…** opens a window that shows the live traffic of
+one connection, for debugging connection problems.  Choose the connection
+from the drop-down:
+
+* **PSKR** — the MQTT protocol exchange (CONNECT, SUBSCRIBE, PINGREQ, …) and
+  each spot message with its topic and JSON payload.
+* **T1 … T4** — the telnet session with the cluster node: the login, the
+  login command, keepalives and ``bye`` that DX Spotter sends, and every line
+  the node sends.  Control characters appear as ``\xNN`` (e.g. ``\x07`` for
+  the bell some nodes send).  Telnet control sequences from the node (e.g.
+  ``DO TERMINAL-TYPE``, ``AYT``) appear as gray ``telnet IAC`` events.  When
+  the node ends the session, the event says whether it closed normally or
+  reset the connection and how long after our last line, and any text it
+  sent without a final newline (e.g. a parting message) is shown as
+  "unfinished text from the node".
+* **WSPR** — each wspr.live query and its reply.
+* **WSJT-X** — one line per UDP datagram: message type, size, address and
+  the readable text fields of the payload.
+* **Rig** — the commands sent to rigctld or DXLab Commander and their
+  replies.
+
+Each line is stamped with the UTC time and marked ``>>`` (sent, red),
+``<<`` (received, white) or ``--`` (connection events such as connecting,
+errors and retries, gray).
+
+Text received is logged only while the window is open, but the last 200
+sent lines and events of each connection are always kept.  When the window
+starts logging a connection it first shows those it has not shown yet, under
+an "earlier sent lines and events" heading, so the login and the login
+command of a session opened at startup are visible.
+
+The window is not modal, so DX Spotter keeps running normally while it is
+open.  **Copy** puts all of the text (with the ``>>`` / ``<<`` / ``--``
+markers) on the clipboard; **Clear** empties the window.  **Exit**, the close
+box or Escape closes the window and stops logging; choosing the menu item
+again reopens it with the text kept and resumes logging the same connection.
+The window keeps the latest 20,000 lines.
 
 Interacting with spots
 ~~~~~~~~~~~~~~~~~~~~~~
