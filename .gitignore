@@ -24,9 +24,11 @@ config/*.mpy
 .Python
 build/
 build_linux/
+build_windows/
 develop-eggs/
 dist/
 dist_linux/
+dist_windows/
 downloads/
 eggs/
 .eggs/

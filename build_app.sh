@@ -60,6 +60,13 @@ fi
 echo "    Python:      $("$PYTHON" --version)"
 echo "    pyinstaller: $("$PYI" --version)"
 
+echo "=== Step 2b: Ensure project dependencies (incl. PyObjC) are installed ==="
+# PyObjC supplies the macOS sleep / wake notifications (src/power_events.py);
+# without it the app builds but cannot close its connections before sleep.
+# --inexact keeps packages installed outside the lock file.
+uv sync --inexact
+"$PYTHON" -c "import objc, AppKit, Foundation; print('    PyObjC:      ' + objc.__version__)"
+
 echo "=== Step 3: Download fresh CTY country file ==="
 mkdir -p "$PROJECT_ROOT/src/data"
 "$PYTHON" -c "
