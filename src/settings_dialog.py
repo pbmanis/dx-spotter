@@ -55,7 +55,8 @@ class SettingsDialog(QDialog):
       number, shared by WSJT-X and the K2K3 Controller's WSPR spots.
     * **WSJT-X** and **WSPR** — which decodes and reports are shown.
     * **Databases** — country file, FCC database, cluster spotter locations,
-      LoTW user list (with the LoTW upload cutoff) and the QRZ.com login.
+      LoTW user list (with the LoTW upload cutoff), the QRZ.com login and
+      the NASA DONKI API key for the space-weather readout.
 
     Result values are read back through the read-only properties
     :attr:`my_grid`, :attr:`log_source`, :attr:`adif_path`,
@@ -127,6 +128,7 @@ class SettingsDialog(QDialog):
         qrz_password: str = "",
         lotw_cutoff_days: int = 365,
         qrz_browser: str = "",
+        space_weather_api_key: str = "DEMO-KEY",
         parent=None,
     ) -> None:
         """Build and populate the settings dialog.
@@ -270,6 +272,9 @@ class SettingsDialog(QDialog):
             Browser key for the "Open on QRZ.com" button (see
             :func:`browser_tabs.browser_choices`).  Default ``''``, or a key
             not offered on this platform: the platform default.
+        space_weather_api_key : str, optional
+            NASA DONKI API key for the space-weather readout.  Default
+            ``'DEMO-KEY'``.
         parent : QWidget or None, optional
             Optional Qt parent widget.
         """
@@ -634,6 +639,24 @@ class SettingsDialog(QDialog):
         qrz_note.setStyleSheet("color: #999999; font-size: 10pt;")
         qrz_layout.addWidget(qrz_note)
 
+        # ── Space Weather ─────────────────────────────────────────────────────
+        space_weather_box = QGroupBox("Space Weather (NASA DONKI)")
+        space_weather_layout = QVBoxLayout(space_weather_box)
+        space_weather_form = QFormLayout()
+        self._space_weather_key_edit = QLineEdit(space_weather_api_key)
+        self._space_weather_key_edit.setPlaceholderText("DEMO-KEY")
+        space_weather_form.addRow("API key:", self._space_weather_key_edit)
+        space_weather_layout.addLayout(space_weather_form)
+        space_weather_note = QLabel(
+            "Used for the geomagnetic storm level in the space-weather readout "
+            "at the top of the window.  DEMO-KEY is NASA's demo key, which is "
+            "rate-limited, so the readout refreshes hourly; with a free personal "
+            "key from api.nasa.gov it refreshes every minute."
+        )
+        space_weather_note.setWordWrap(True)
+        space_weather_note.setStyleSheet("color: #999999; font-size: 10pt;")
+        space_weather_layout.addWidget(space_weather_note)
+
         # ── DX Cluster (Telnet) ───────────────────────────────────────────────
         telnet_filter_box = QGroupBox("DX Cluster Filtering")
         telnet_filter_layout = QVBoxLayout(telnet_filter_box)
@@ -855,6 +878,7 @@ class SettingsDialog(QDialog):
         tab_db_layout.addWidget(spotter_box)
         tab_db_layout.addWidget(lotw_box)
         tab_db_layout.addWidget(qrz_box)
+        tab_db_layout.addWidget(space_weather_box)
         tab_db_layout.addStretch()
         tabs.addTab(tab_db, "Databases")
 
@@ -1251,6 +1275,11 @@ class SettingsDialog(QDialog):
     def qrz_browser(self) -> str:
         """Browser key chosen for the "Open on QRZ.com" button."""
         return self._qrz_browser_combo.currentData()
+
+    @property
+    def space_weather_api_key(self) -> str:
+        """NASA DONKI API key entered in the dialog; ``'DEMO-KEY'`` if blank."""
+        return self._space_weather_key_edit.text().strip() or "DEMO-KEY"
 
     @property
     def lotw_cutoff_days(self) -> int:

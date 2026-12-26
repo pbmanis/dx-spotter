@@ -95,8 +95,22 @@ echo "=== Step 5: Build .app bundle ==="
     --workpath "$PROJECT_ROOT/build" \
     --noconfirm
 
+echo "=== Step 6: Install in /Applications ==="
+APP_BUNDLE="$PROJECT_ROOT/dist/DXSpotter.app"
+INSTALLED_APP="/Applications/DXSpotter.app"
+if pgrep -xq DXSpotter; then
+    # Replacing a running app's files can crash it; quit it and run again.
+    echo "    DX Spotter is running: not installed.  Quit it and run:" >&2
+    echo "    rm -rf \"$INSTALLED_APP\" && ditto \"$APP_BUNDLE\" \"$INSTALLED_APP\"" >&2
+else
+    # Replace the old copy whole (ditto alone would leave stale files in it).
+    rm -rf "$INSTALLED_APP"
+    ditto "$APP_BUNDLE" "$INSTALLED_APP"
+    echo "    Installed: $INSTALLED_APP"
+fi
+
 echo ""
 echo "=== Build complete ==="
-echo "    App bundle: $PROJECT_ROOT/dist/DXSpotter.app"
+echo "    App bundle: $APP_BUNDLE"
 echo ""
-echo "To test: open \"$PROJECT_ROOT/dist/DXSpotter.app\""
+echo "To run: open \"$INSTALLED_APP\""

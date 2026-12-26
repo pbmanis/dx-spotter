@@ -116,6 +116,10 @@ class AppConfig:
         ``'chrome'``, ``'edge'``, ``'brave'`` or ``'default'`` (system
         default browser, new tab); see :mod:`browser_tabs`.  Default
         ``'safari'`` on macOS, ``'edge'`` on Windows, ``'default'`` on Linux.
+    space_weather_api_key : str
+        NASA DONKI API key for the space-weather readout.  Default
+        ``'DEMO-KEY'`` (NASA's demo key; the readout refreshes hourly, or
+        every minute with a personal key).
     rx_grid_prefixes : list[str]
         Two-character Maidenhead grid prefixes used to restrict PSK Reporter
         spots to those reported by stations in the operator's region.  Only
@@ -265,6 +269,7 @@ class AppConfig:
     qrz_username: str = ""
     lotw_cutoff_days: int = 365
     qrz_browser: str = field(default_factory=platform_default_browser)
+    space_weather_api_key: str = "DEMO-KEY"
     rx_grid_prefixes: list[str] = field(
         default_factory=lambda: ["FM", "FN", "FL", "EL", "EN", "EM"]
     )
@@ -404,6 +409,9 @@ def load_config() -> AppConfig:
     cfg.qrz_username = str(lookup.get("qrz_username", cfg.qrz_username))
     cfg.lotw_cutoff_days = int(lookup.get("lotw_cutoff_days", cfg.lotw_cutoff_days))
     cfg.qrz_browser = str(lookup.get("qrz_browser", cfg.qrz_browser))
+    cfg.space_weather_api_key = str(
+        lookup.get("space_weather_api_key", cfg.space_weather_api_key)
+    )
 
     rig = data.get("rig", {})
     cfg.rig_control_enabled = bool(
@@ -518,6 +526,7 @@ hide_time_column = {"true" if cfg.hide_time_column else "false"}
 qrz_username     = "{cfg.qrz_username}"
 lotw_cutoff_days = {cfg.lotw_cutoff_days}
 qrz_browser      = "{cfg.qrz_browser}"
+space_weather_api_key = "{cfg.space_weather_api_key}"
 
 [rig]
 rig_control_enabled    = {"true" if cfg.rig_control_enabled else "false"}

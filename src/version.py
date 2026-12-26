@@ -11,7 +11,10 @@ version for the whole project.  Everything else derives from it:
 * ``src/main_window.py`` and ``docs/conf.py`` import it for the window
   title and documentation build.
 
-To release a new version, edit this line and nothing else.
+The version is the release date and a patch number, ``yyyy.mm.dd.patch``
+(e.g. ``2026.12.19.0``): digits and dots only, no other text such as a git
+hash.  The patch number starts at ``0`` and counts further releases made on
+the same day.  To release a new version, edit this line and nothing else.
 """
 
-__version__: str = "0.4.6.0"
+__version__: str = "2026.12.19.0"

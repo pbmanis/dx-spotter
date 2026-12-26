@@ -51,6 +51,7 @@ from get_propagation import (
 )
 from qrz_lookup import QrzClient, QrzResult
 from snr_history import SnrHistory, SnrHistoryPopup
+from space_weather_panel import SpaceWeatherPanel
 from spot_window import DataFilter, SpotTable, make_app_icon  # noqa: F401 (re-exported)
 from version import __version__
 
@@ -170,6 +171,7 @@ class MainWindow(QMainWindow):
         initial_args: argparse.Namespace,
         initial_criterion: str = "mixed",
         initial_display_filter: str = "all",
+        space_weather_api_key: str = "",
     ) -> None:
         """Create the main window and all child widgets.
 
@@ -183,6 +185,9 @@ class MainWindow(QMainWindow):
             ``'mixed'``).
         initial_display_filter : str, optional
             Display filter to pre-select in the radio group (default ``'all'``).
+        space_weather_api_key : str, optional
+            NASA DONKI API key for the space-weather readout; empty (default)
+            for NASA's demo key.
         """
         super().__init__()
         self.setWindowTitle(f"DX Spotter V{__version__}")
@@ -223,6 +228,19 @@ class MainWindow(QMainWindow):
         clock_bar.addWidget(self._clock_label)
 
         self.addToolBar(clock_bar)
+
+        # ── Second toolbar row: space weather, right-aligned under the sun times ──
+        self.addToolBarBreak()
+        space_weather_bar = QToolBar()
+        space_weather_bar.setMovable(False)
+        space_weather_spacer = QWidget()
+        space_weather_spacer.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
+        space_weather_bar.addWidget(space_weather_spacer)
+        self._space_weather = SpaceWeatherPanel(space_weather_api_key, self.statusBar())
+        space_weather_bar.addWidget(self._space_weather)
+        self.addToolBar(space_weather_bar)
 
         self._clock_timer = QTimer(self)
         self._clock_timer.timeout.connect(self._update_clock)
@@ -698,6 +716,16 @@ class MainWindow(QMainWindow):
             :meth:`~snr_history.SnrHistoryPopup.set_background`.
         """
         self._table_snr_popup.set_background(color)
+
+    def set_space_weather_api_key(self, api_key: str) -> None:
+        """Set the NASA DONKI API key of the space-weather readout.
+
+        Parameters
+        ----------
+        api_key : str
+            API key; empty for NASA's demo key (hourly refresh).
+        """
+        self._space_weather.set_api_key(api_key)
 
     def set_qrz_login(self, username: str, password: str) -> None:
         """Set the QRZ.com login used by the DX Call right-click popup.

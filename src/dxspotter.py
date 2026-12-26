@@ -1860,6 +1860,7 @@ class DXSpotter:
             initial_args=self.args,
             initial_criterion=cfg.criterion,
             initial_display_filter=cfg.display_filter,
+            space_weather_api_key=cfg.space_weather_api_key,
         )
         self.window.settings_changed.connect(self._apply_settings)
         self.window.restart_requested.connect(self._restart)
@@ -2276,6 +2277,7 @@ class DXSpotter:
             qrz_password=load_qrz_password(cfg.qrz_username),
             lotw_cutoff_days=cfg.lotw_cutoff_days,
             qrz_browser=cfg.qrz_browser,
+            space_weather_api_key=cfg.space_weather_api_key,
             parent=self.window,
         )
         dlg.fcc_update_requested.connect(self._start_fcc_update)
@@ -2323,6 +2325,8 @@ class DXSpotter:
         self._spotter_locator.set_qrz_login(cfg.qrz_username, dlg.qrz_password)
         cfg.qrz_browser = dlg.qrz_browser
         self.window.set_qrz_browser(cfg.qrz_browser)
+        cfg.space_weather_api_key = dlg.space_weather_api_key
+        self.window.set_space_weather_api_key(cfg.space_weather_api_key)
         cfg.rx_grid_prefixes = dlg.rx_grid_prefixes
         cfg.wsjt_reshow_secs = dlg.wsjt_reshow_secs
         cfg.wsjt_no_spot_mins = dlg.wsjt_no_spot_mins
