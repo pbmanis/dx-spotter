@@ -118,8 +118,8 @@ class AppConfig:
         ``'safari'`` on macOS, ``'edge'`` on Windows, ``'default'`` on Linux.
     space_weather_api_key : str
         NASA DONKI API key for the space-weather readout.  Default
-        ``'DEMO-KEY'`` (NASA's demo key; the readout refreshes hourly, or
-        every minute with a personal key).
+        ``'DEMO-KEY'`` (NASA's demo key; the storm level is fetched hourly,
+        or every 15 minutes with a personal key).
     rx_grid_prefixes : list[str]
         Two-character Maidenhead grid prefixes used to restrict PSK Reporter
         spots to those reported by stations in the operator's region.  Only

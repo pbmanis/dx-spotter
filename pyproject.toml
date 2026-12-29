@@ -35,7 +35,13 @@ dependencies = [
     "ruff>=0.17.6",
     "keyring>=25.7.0",
     "pyobjc-framework-cocoa>=13.1 ; sys_platform == 'darwin'",
+    "spacewx",
 ]
+
+# Space weather is a separate package, checked out beside this folder
+# (../spacewx), shared with the K2/K3 controller.
+[tool.uv.sources]
+spacewx = { path = "../spacewx", editable = true }
 
 [project.scripts]
 dedup = "tools.adif_dedup:main"

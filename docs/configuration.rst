@@ -195,6 +195,9 @@ download finishes, no station shows as a LoTW user.
 A station that uploads rarely may still confirm eventually, so treat the
 cutoff as a hint, not a rule.
 
+Online Services tab
+~~~~~~~~~~~~~~~~~~~
+
 **QRZ.com Lookup**
 
 Used by the right-click popup on a **DX Call** cell (see
@@ -278,6 +281,15 @@ browser (new tab).  The chosen browser is started if it is not running.
    **Pin Tab**) to keep a permanent lookup tab.  DX Spotter reuses the
    pinned tab like any other qrz.com tab, and it stays put when you close
    other tabs or restart the browser.
+
+**Space Weather (NASA DONKI)**
+
+* **API key** — the NASA key used for the geomagnetic storm level in the
+  space-weather line at the top of the window.  ``DEMO-KEY`` (the default) is
+  NASA's shared demo key, limited to 50 requests a day, so the storm level is
+  fetched hourly.  With a free personal key from https://api.nasa.gov it is
+  fetched every 15 minutes.  The other space-weather values are fetched
+  hourly either way; see the space-weather line in :doc:`usage`.
 
 .. note::
 
@@ -452,8 +464,9 @@ TOML key reference
 [lookup]
 ~~~~~~~~
 
-QRZ.com and LoTW settings (Settings → Databases).  The QRZ password is not
-stored here; it is kept in the system keychain.
+QRZ.com and space-weather settings (Settings → Online Services) and the LoTW
+settings (Settings → Databases).  The QRZ password is not stored here; it is
+kept in the system keychain.
 
 .. option:: qrz_username = ""
 
@@ -474,6 +487,12 @@ stored here; it is kept in the system keychain.
    (e.g. ``"safari"`` in a config copied from a Mac to a Windows computer) is
    treated as the platform default.  See `Opening QRZ pages in the
    browser`_.
+
+.. option:: space_weather_api_key = "DEMO-KEY"
+
+   NASA DONKI API key for the space-weather line's geomagnetic storm level:
+   fetched hourly with ``"DEMO-KEY"`` (NASA's demo key), every 15 minutes
+   with a personal key.
 
 [rig]
 ~~~~~
@@ -628,6 +647,7 @@ Example config.toml
    qrz_username     = "W1XYZ"
    lotw_cutoff_days = 365
    qrz_browser      = "safari"
+   space_weather_api_key = "DEMO-KEY"
 
    [rig]
    rig_control_enabled    = true

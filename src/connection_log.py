@@ -30,7 +30,17 @@ from collections import deque
 from collections.abc import Callable
 
 # Source names, in the order the window offers them
-SOURCES: tuple[str, ...] = ("PSKR", "T1", "T2", "T3", "T4", "WSPR", "WSJT-X", "Rig")
+SOURCES: tuple[str, ...] = (
+    "PSKR",
+    "T1",
+    "T2",
+    "T3",
+    "T4",
+    "WSPR",
+    "WSJT-X",
+    "Rig",
+    "SpaceWx",
+)
 
 # Directions of a logged line
 SENT: str = "sent"

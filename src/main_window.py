@@ -38,6 +38,7 @@ from PyQt6.QtWidgets import (
 )
 from pyqtgraph.dockarea import Dock, DockArea
 from pyqtgraph.parametertree import Parameter, ParameterTree
+from spacewx.panel import SpaceWeatherPanel
 
 from band_map import BandMap
 from call_grids import DX_GRIDS, is_grid
@@ -51,7 +52,6 @@ from get_propagation import (
 )
 from qrz_lookup import QrzClient, QrzResult
 from snr_history import SnrHistory, SnrHistoryPopup
-from space_weather_panel import SpaceWeatherPanel
 from spot_window import DataFilter, SpotTable, make_app_icon  # noqa: F401 (re-exported)
 from version import __version__
 
@@ -723,9 +723,20 @@ class MainWindow(QMainWindow):
         Parameters
         ----------
         api_key : str
-            API key; empty for NASA's demo key (hourly refresh).
+            API key; empty for NASA's demo key.
         """
         self._space_weather.set_api_key(api_key)
+
+    def set_space_weather_paused(self, paused: bool) -> None:
+        """Pause the space-weather checks (system sleep) or resume them.
+
+        Parameters
+        ----------
+        paused : bool
+            ``True`` to stop the checks; ``False`` to restart them and
+            refresh now.
+        """
+        self._space_weather.set_paused(paused)
 
     def set_qrz_login(self, username: str, password: str) -> None:
         """Set the QRZ.com login used by the DX Call right-click popup.
@@ -784,7 +795,7 @@ class MainWindow(QMainWindow):
         message: str = (
             "Looking up on QRZ…"
             if client is not None
-            else "QRZ: no login set (Settings → Databases)"
+            else "QRZ: no login set (Settings → Online Services)"
         )
         self._call_info_popup.show_call(
             call, self.mapFromGlobal(global_pos), self._lotw_cutoff_days, message

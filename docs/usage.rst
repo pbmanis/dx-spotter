@@ -165,6 +165,48 @@ Window layout
    via LoTW and paper only).  Right: your callsign and grid, today's sunrise
    and sunset at your grid (UTC and local time), and the UTC clock.
 
+**Space-weather line (second toolbar row)**
+   The current space weather, for monitoring propagation without other
+   tools: the time the indices were fetched (UTC), solar flux (**SFI**),
+   sunspot number (**SN**), **A** and **K** indices, geomagnetic storm level
+   or field condition (**GeoM**), proton (**P**) and electron (**E**) flux
+   and the current **X-Ray** class.  Hover over the line to see when the
+   indices were fetched and any source that failed.  The buttons:
+
+   * **Update** — refresh now (each source at most once every 5 minutes).
+   * **Plot X/Bz** — a window plotting the GOES X-ray flux of the last 72
+     hours and the solar-wind Bz of the last 24 hours.
+   * **MUF Map** / **foF2 Map** — the current KC2G maps of the maximum
+     usable frequency and the F2-layer critical frequency.
+
+   Each source is fetched only as often as its data change, to keep the
+   load on the free services low:
+
+   ======================  ==========================================  ===============================
+   Source                  Data                                        Fetched
+   ======================  ==========================================  ===============================
+   HamQSL                  SFI, SN, A, K, P, E, X-ray class, field     hourly
+   NASA DONKI              geomagnetic storm level                     every 15 min with a personal
+                                                                       API key, hourly with DEMO-KEY
+   NOAA SWPC               X-ray and Bz history                        every 15 min, only while the
+                                                                       plot window is open
+   KC2G                    MUF and foF2 maps                           when shown, at most every 15 min
+   ======================  ==========================================  ===============================
+
+   A source that fails keeps its last values and is tried again after its
+   interval.  The checks pause while the computer sleeps.  The NASA API key
+   is set in Settings (see :doc:`configuration`).
+
+   The line comes from the separate ``spacewx`` package (the ``spacewx``
+   folder beside ``dx-spotter``), which the K2/K3 controller also uses.  Its
+   fetches are kept in a cache folder shared by every program on the
+   computer that uses the package (macOS ``~/Library/Caches/SpaceWx``,
+   Windows ``%LOCALAPPDATA%\SpaceWx``, Linux ``~/.cache/spacewx``), so each
+   source is fetched once per interval however many of them are running.
+   The line checks the cache every minute, so values fetched by the other
+   program appear within a minute.  The package also runs on its own as a
+   one-row window (``uv run spacewx`` in the ``spacewx`` folder).
+
 **Menus**
    * **File** — **Reload Log** (re-read the log and recolor the spots),
      **Restart** (clear all spots, SNR history and report counts, and
@@ -257,6 +299,9 @@ from the drop-down:
   the readable text fields of the payload.
 * **Rig** — the commands sent to rigctld or DXLab Commander and their
   replies.
+* **SpaceWx** — each space-weather request (HamQSL, NASA DONKI, NOAA, KC2G)
+  with the reply's HTTP status and size, and any error.  The NASA API key is
+  shown as ``***``.
 
 Each line is stamped with the UTC time and marked ``>>`` (sent, red),
 ``<<`` (received, white) or ``--`` (connection events such as connecting,
@@ -393,7 +438,14 @@ reads the `CTY country file <https://www.country-files.com/>`_
 (``cty.plist``), which maps prefixes to countries, CQ zones, ADIF numbers
 and coordinates.  Known errors are corrected afterwards (KG4 with a
 three-letter suffix is the United States, not Guantanamo Bay; the JD1 and 3Y
-splits).
+splits).  W1AW signing from a state adds the state to the call
+(``W1AW/4GA``, ``W1AW/7WA``), which pyhamtools reads as a foreign prefix (4G
+Philippines, 7W Algeria).  For W1AW only, two letters after the district
+digit that name one of the 50 states (also after a space, ``/`` or ``-``, or
+as the first word of a cluster comment) are taken as the state: the station
+shows as ``W1AW/4 GA``, its entity is looked up as ``W1AW/4`` (United
+States), and the state is used for WAS and, without a grid, the map
+position.  Other letters leave the call unchanged.
 
 Cache location
 ~~~~~~~~~~~~~~

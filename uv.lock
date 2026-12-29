@@ -386,6 +386,7 @@ dependencies = [
     { name = "pyqt6", marker = "sys_platform != 'linux'" },
     { name = "pyqtgraph" },
     { name = "ruff" },
+    { name = "spacewx" },
 ]
 
 [package.dev-dependencies]
@@ -412,6 +413,7 @@ requires-dist = [
     { name = "pyqt6", marker = "sys_platform != 'linux'", specifier = ">=6.11.0" },
     { name = "pyqtgraph", specifier = ">=0.14.0" },
     { name = "ruff", specifier = ">=0.17.6" },
+    { name = "spacewx", editable = "../spacewx" },
 ]
 
 [package.metadata.requires-dev]
@@ -1359,6 +1361,23 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/5e/77/2dcfa996b01702ab8fd0763d84098f6a640d6162a328f1c04c2697579a1a/soupsieve-3.0.3.tar.gz", hash = "sha256:7dcf6022eed0399eb9934a75e020148f7a2024c37b7dfcd3cf2c5505d69c364e", size = 115923, upload-time = "2026-10-12T13:21:17.696Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/49/ca/f639c80449997b88aba7bc9705d25dd76cc0844f45f187862fd8f8bb18fa/soupsieve-3.0.3-py3-none-any.whl", hash = "sha256:fa30e3ba4809cb81ce1f3209f2fbe3e779fc445f0439bc147a0d7c4601743f21", size = 41705, upload-time = "2026-10-12T13:21:16.474Z" },
+]
+
+[[package]]
+name = "spacewx"
+source = { editable = "../spacewx" }
+
+[package.metadata]
+requires-dist = [
+    { name = "pyqt6", marker = "extra == 'gui'", specifier = ">=6.6" },
+    { name = "pyqtgraph", marker = "extra == 'gui'", specifier = ">=0.13" },
+]
+provides-extras = ["gui"]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "pytest", specifier = ">=8.3" },
+    { name = "ruff", specifier = ">=0.17" },
 ]
 
 [[package]]

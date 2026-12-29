@@ -55,8 +55,9 @@ class SettingsDialog(QDialog):
       number, shared by WSJT-X and the K2K3 Controller's WSPR spots.
     * **WSJT-X** and **WSPR** — which decodes and reports are shown.
     * **Databases** — country file, FCC database, cluster spotter locations,
-      LoTW user list (with the LoTW upload cutoff), the QRZ.com login and
-      the NASA DONKI API key for the space-weather readout.
+      LoTW user list (with the LoTW upload cutoff).
+    * **Online Services** — the QRZ.com login and the NASA DONKI API key
+      for the space-weather readout.
 
     Result values are read back through the read-only properties
     :attr:`my_grid`, :attr:`log_source`, :attr:`adif_path`,
@@ -650,8 +651,9 @@ class SettingsDialog(QDialog):
         space_weather_note = QLabel(
             "Used for the geomagnetic storm level in the space-weather readout "
             "at the top of the window.  DEMO-KEY is NASA's demo key, which is "
-            "rate-limited, so the readout refreshes hourly; with a free personal "
-            "key from api.nasa.gov it refreshes every minute."
+            "rate-limited, so the storm level is fetched hourly; with a free "
+            "personal key from api.nasa.gov it is fetched every 15 minutes.  "
+            "The other indices are fetched hourly either way."
         )
         space_weather_note.setWordWrap(True)
         space_weather_note.setStyleSheet("color: #999999; font-size: 10pt;")
@@ -877,10 +879,15 @@ class SettingsDialog(QDialog):
         tab_db_layout.addWidget(fcc_box)
         tab_db_layout.addWidget(spotter_box)
         tab_db_layout.addWidget(lotw_box)
-        tab_db_layout.addWidget(qrz_box)
-        tab_db_layout.addWidget(space_weather_box)
         tab_db_layout.addStretch()
         tabs.addTab(tab_db, "Databases")
+
+        tab_online = QWidget()
+        tab_online_layout = QVBoxLayout(tab_online)
+        tab_online_layout.addWidget(qrz_box)
+        tab_online_layout.addWidget(space_weather_box)
+        tab_online_layout.addStretch()
+        tabs.addTab(tab_online, "Online Services")
 
         layout.addWidget(tabs)
         layout.addWidget(buttons)

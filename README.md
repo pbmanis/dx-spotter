@@ -53,6 +53,17 @@ You can download cty plist from https://www.country-files.com/cty/cty.plist and 
 
 # History
 
+2026.12.29.0 : 2026-12-29.
+
+* W1AW signing from a state (`W1AW/4GA`, `W1AW/7WA`, `W1AW/4 GA`) shows as `W1AW/4 GA`, one row per state, in the United States (not Philippines / Algeria); the state is used for WAS and, without a grid, the map position.
+* Settings: the QRZ.com and space-weather settings moved from Databases to a new Online Services tab.
+
+2026.12.26.0 : 2026-12-26.
+
+* Versions are now the release date plus a patch number (`yyyy.mm.dd.patch`).
+* Space-weather line under the clock bar: SFI, sunspots, A, K, geomagnetic storm level, proton and electron flux, X-ray class; X-ray / Bz plot; KC2G MUF and foF2 maps (from elecraftlib). Each source is fetched only as often as its data change (HamQSL hourly; NASA DONKI every 15 min with a personal key, hourly with DEMO-KEY; NOAA series only while the plot is open). Paused during sleep; shown in File → Logging Connections as SpaceWx.
+* Space weather moved to the separate `spacewx` package (the `spacewx` folder beside `dx-spotter`), shared with the K2/K3 controller. Fetches go through a cache shared by the programs on the computer, so each source is fetched once per interval however many are running; the line checks the cache every minute.
+
 0.4.6.0 : 2026-12-22.
 
 * Cluster, PSKR and WSPR connections: one connection per source, opened at startup and closed on every exit (with a popup listing what was closed); retry only after 5 minutes on a network error; no retry when the server drops or refuses the session (popup with Reconnect / Open Settings).

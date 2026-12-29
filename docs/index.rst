@@ -40,6 +40,8 @@ The project is licensed under the MIT License.
    api/power_events
    api/qrz_lookup
    api/settings_dialog
+   api/space_weather
+   api/space_weather_panel
    api/spot_window
    api/telnet_cluster
    api/wsjtx_listener

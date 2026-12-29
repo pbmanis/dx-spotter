@@ -17,4 +17,4 @@ hash.  The patch number starts at ``0`` and counts further releases made on
 the same day.  To release a new version, edit this line and nothing else.
 """
 
-__version__: str = "2026.12.19.0"
+__version__: str = "2026.12.29.0"

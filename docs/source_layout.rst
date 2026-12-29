@@ -40,3 +40,14 @@ Source Layout
      tools/
        adif_dedup.py          — ADIF duplicate remover (``uv run dedup``)
        fetch_naturalearth.py  — Natural Earth map download (``uv run fetch-naturalearth``)
+
+Space weather is the separate ``spacewx`` package, in the ``spacewx`` folder
+beside ``dx-spotter`` (a path dependency in ``pyproject.toml``):
+
+.. code-block:: text
+
+   spacewx/src/spacewx/
+     client.py                — Indices, X-ray / Bz series, KC2G maps; fetch intervals
+     cache.py                 — Fetch cache shared by the programs on the computer
+     panel.py                 — Space-weather line, X-ray / Bz plot, map windows
+     app.py                   — Stand-alone window (``uv run spacewx``)

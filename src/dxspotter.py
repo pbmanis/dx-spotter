@@ -17,12 +17,14 @@ import traceback
 from collections.abc import Callable
 from typing import ClassVar
 
+import spacewx
 from colorama import Fore, Style
 from pyhamtools import Callinfo, LookupLib
 from pyhamtools.locator import calculate_distance as qth_distance
 from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
+import connection_log
 import cty_cache
 import error_log
 import fcc_db
@@ -30,7 +32,7 @@ import lotw_users
 from adif_log import ADIFLog, read_qso_records
 from appconfig import AppConfig, config_path, load_config, save_config
 from call_grids import SPOTTER_GRIDS
-from callsign_corrections import correct_entity
+from callsign_corrections import correct_entity, split_state, w1aw_station
 from commander_client import CommanderClient
 from commander_client import is_available as commander_available
 from grayline_view import GraylineView, MapFilesPlaceholder, offer_map_download
@@ -307,6 +309,7 @@ class DXSpotter:
         """
         if self.cinfo is None:
             return "Unknown"
+        call = split_state(call)[0]  # 'W1AW/4 GA' -> 'W1AW/4'
         try:
             if self.cinfo.check_if_mm(call):
                 return "Maritime Mobile"
@@ -332,6 +335,7 @@ class DXSpotter:
         """
         if self.cinfo is None:
             return -1
+        call = split_state(call)[0]  # 'W1AW/4 GA' -> 'W1AW/4'
         try:
             if self.cinfo.check_if_mm(call) or self.cinfo.check_if_am(call):
                 return -1
@@ -627,10 +631,13 @@ class DXSpotter:
         # Before system sleep: log out of the clusters and disconnect from
         # PSKR, so the nodes see a clean logout rather than a session that
         # times out.  Sources halted by the server (dropped / refused) stay
-        # closed after wake.  wspr.live (a poll) and WSJT-X (local UDP) are
-        # left as they are.
+        # closed after wake.  The space-weather checks are paused, so they do
+        # not run before the network is back; wspr.live (a poll) and WSJT-X
+        # (local UDP) are left as they are.
         if self._wake_timer is not None:
             self._wake_timer.stop()
+        if self.window is not None:
+            self.window.set_space_weather_paused(True)
         for index, cluster in list(self._telnet_clusters.items()):
             if not cluster.dropped_by_server:
                 self._telnet_resume.add(index)
@@ -649,7 +656,10 @@ class DXSpotter:
         self._wake_timer.start(self._WAKE_RECONNECT_DELAY_MS)
 
     def _resume_after_wake(self) -> None:
-        # Reopen the cluster and PSKR connections closed by _on_will_sleep.
+        # Reopen the cluster and PSKR connections closed by _on_will_sleep,
+        # and resume the space-weather checks.
+        if self.window is not None:
+            self.window.set_space_weather_paused(False)
         for index in sorted(self._telnet_resume):
             self._start_telnet(index)
         self._telnet_resume.clear()
@@ -771,6 +781,7 @@ class DXSpotter:
             loc = payload["sl"]
             direction = "RX"
             color = colorline + "| RX"
+        call = w1aw_station(call)  # 'W1AW/4GA' -> 'W1AW/4 GA'
 
         country = self.get_country_text(call)
 
@@ -1057,7 +1068,8 @@ class DXSpotter:
         # Called from a TelnetCluster background thread — only uses Qt signals
         # (thread-safe) for all GUI interactions.
         assert self.args is not None
-        call = raw["call"]
+        # 'W1AW/4 GA' arrives as the call 'W1AW/4' and a comment 'GA ...'
+        call = w1aw_station(raw["call"], raw.get("comment", ""))
         freq_hz = raw["abs_freq_hz"]
         mode = raw.get("md", "")
 
@@ -1188,6 +1200,8 @@ class DXSpotter:
         if self.wsjt_listener is None:
             return
         call = spot_data.get("call", "")
+        # The call as WSJT-X writes it ('W1AW/4 GA' -> 'W1AW/4GA')
+        wsjt_call: str = call.replace(" ", "")
         source = spot_data.get("source", "psk")
 
         # Prefer the freshest WSJT-X decode — updated every 15 s regardless
@@ -1225,7 +1239,7 @@ class DXSpotter:
             msg = spot_data.get("msg", "")
             if not msg:
                 loc = spot_data.get("loc", "")
-                msg = f"CQ {call} {loc[:4]}".strip() if call else ""
+                msg = f"CQ {wsjt_call} {loc[:4]}".strip() if call else ""
             print(
                 f"Double-click: {call} ({source}) — no cached WSJT-X decode, "
                 f"using spot-row values"
@@ -1273,12 +1287,12 @@ class DXSpotter:
 
                 threading.Thread(target=_qsy_digital, daemon=True).start()
 
-        self.wsjt_listener.highlight_call(call, bg=(255, 200, 0), fg=(0, 0, 0))
+        self.wsjt_listener.highlight_call(wsjt_call, bg=(255, 200, 0), fg=(0, 0, 0))
         # Configure sets DX call, Rx DF, and generates standard messages
         # without needing a band-activity match (unlike Reply).
         self.wsjt_listener.configure(
             rx_df=df,
-            dx_call=call,
+            dx_call=wsjt_call,
             dx_grid=loc,
             generate_messages=True,
         )
@@ -1849,6 +1863,14 @@ class DXSpotter:
         # After the excepthook above: the session log's hook records an
         # unhandled exception, then chains to it (close sources and exit)
         error_log.start_session(self._error_state, __version__)
+        # Space-weather requests go to File -> Logging Connections (SpaceWx)
+        # and its failures to the session log
+        spacewx.set_loggers(
+            traffic=lambda direction, text: connection_log.log(
+                "SpaceWx", direction, text
+            ),
+            error=error_log.log_event,
+        )
         # For PyInstaller bundles (sys.frozen=True) the dock icon comes from the
         # bundle's ICNS via Info.plist.  Calling setWindowIcon() here would
         # override it with a PyQt6-created NSImage sized incorrectly by macOS.
