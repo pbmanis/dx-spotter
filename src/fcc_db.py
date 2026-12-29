@@ -555,6 +555,23 @@ _CLASS_NAMES: dict[str, str] = {
 }
 
 
+def us_state_center(state: str) -> tuple[float, float] | None:
+    """Return the center of a US state or territory, or ``None``.
+
+    Parameters
+    ----------
+    state : str
+        Two-letter postal abbreviation (case-insensitive, e.g. ``'GA'``).
+
+    Returns
+    -------
+    tuple[float, float] or None
+        ``(latitude, longitude)`` of the state center in decimal degrees, or
+        ``None`` if the abbreviation is not a US state or territory.
+    """
+    return _US_STATE_CENTROIDS.get(state.upper())
+
+
 @functools.lru_cache(maxsize=8192)
 def lookup_state_center(call: str) -> tuple[float, float] | None:
     """Return the center of the US state a callsign is licensed in, or ``None``.

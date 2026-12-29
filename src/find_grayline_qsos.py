@@ -35,6 +35,7 @@ import cty_cache
 import fcc_db
 from adif_log import QsoRecord, read_qso_records
 from appconfig import load_config
+from callsign_corrections import split_state
 from get_propagation import (
     ANSI_RESET,
     EARTH_RADIUS_KM,
@@ -492,11 +493,13 @@ def worked_location(
         ``((lat, lon), source)``, where source is ``'grid'`` (the locator
         center), ``'refined'`` (a 4-character locator replaced by the
         cty.dat entity position, which lies inside the square), ``'state'``
-        (no valid locator, a mainland US call; the center of its licensee's
+        (no valid locator, a mainland US call; the center of the state of a
+        W1AW station in a state, ``'W1AW/4 GA'``, otherwise of its licensee's
         state from the FCC database) or ``'callsign'`` (no valid locator;
         entity position).  ``'state'`` and ``'callsign'`` are
         :data:`APPROXIMATE_SOURCES`.  None if neither is known.
     """
+    call, station_state = split_state(call)  # 'W1AW/4 GA' -> 'W1AW/4', 'GA'
     entity_location: tuple[float, float] | None = None
     entity_dxcc: int = -1
     if callinfo is not None:
@@ -510,7 +513,11 @@ def worked_location(
         grid_location: tuple[float, float] = maidenhead_to_latlon(locator)
     except ValueError:
         if entity_dxcc == MAINLAND_US_DXCC:
-            state_center: tuple[float, float] | None = fcc_db.lookup_state_center(call)
+            state_center: tuple[float, float] | None = (
+                fcc_db.us_state_center(station_state)
+                if station_state
+                else fcc_db.lookup_state_center(call)
+            )
             if state_center is not None:
                 return state_center, "state"
         return (entity_location, "callsign") if entity_location else None

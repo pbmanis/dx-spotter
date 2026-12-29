@@ -2809,3 +2809,137 @@ cross-platform spec exists only on this computer.
     51), and the last matching rule wins, so the spec was still ignored and
     had never been committed.  Moved the exception to just after "*.spec";
     git status now lists dx-spotter.spec as untracked.
+
+----------------------------------------------------------------------
+2026-12-26  Space weather (d51e856 from the other computer): polling
+fixed, small items, version 2026.12.26.0
+
+1. Polling.  With a personal NASA key the panel refreshed every 60 s, and
+   each refresh fetched HamQSL, DONKI and NOAA's two 7-day GOES X-ray files
+   plus the Bz file.  Now (space_weather.py) each source has its own
+   minimum interval, enforced in the fetch layer (_refresh / _Source,
+   unix times so sleep counts):
+     HamQSL hourly; DONKI 15 min with a personal key, hourly with DEMO-KEY
+     (50 requests a day); NOAA X-ray / Bz 15 min and only when
+     include_series (plot window open); KC2G maps 15 min (cache now uses
+     time.time).  force (Update button) still waits 5 min per source.
+     A failed source keeps its last good value and is retried only after
+     its interval.  DONKI state is keyed by API key, so a new key is
+     fetched at once.  SpaceWeatherData.fetched_at = time the HamQSL
+     indices were fetched (None if never).
+   space_weather_panel.py: 15-min check timer (sources gate themselves);
+   refresh(force); a refresh asked for during a fetch follows it; plot
+   window opening triggers a refresh; set_paused().
+2. Version 2026.12.26.0 (was 2026.12.19.0).
+4. Small items:
+   - Logging Connections source "SpaceWx" (GET with api_key masked as ***,
+     HTTP status and size, errors).
+   - Sleep / wake: _on_will_sleep pauses the checks;
+     _resume_after_wake (15 s after wake) resumes and refreshes
+     (MainWindow.set_space_weather_paused).
+   - tests/test_space_weather.py (adapted from elecraftlib; values,
+     intervals, forced refresh, failure handling, key masking).
+   - Docs: usage (space-weather line, source table, SpaceWx log source),
+     configuration (API key, [lookup] key, example), api pages, index,
+     source_layout; README history 2026.12.26.0.  Settings note and
+     appconfig docstring corrected (no "every minute").
+   - PyInstaller: hooks for PyQt6.QtSvg / QtSvgWidgets ship with
+     PyInstaller 6.22; spec unchanged.
+Verified without any network access: pytest 130 passed, 1 pre-existing
+failure; panel scheduling offscreen with a fake fetch (startup, Update
+forced, series only with plot open, follow-up refresh, pause / resume,
+new key); controller sleep / wake calls; Sphinx no new warnings.
+App not built.
+
+=============================================================================
+Claude Code Session Notes — DX Spotter
+=============================================================================
+Date: 2026-12-26
+Model: claude-opus-5-5
+
+1. CLUSTER RECONNECT CHECK (the K1TTT "every 7 s" complaint)
+  The fix of 2026-12-22 is intact: TelnetCluster.run() waits
+  RECONNECT_DELAY_S (300 s) after a network error and ends when the node
+  closes the session.  The controller reconnects a cluster only at startup,
+  on a Settings change of enabled/host/port/callsign, once 15 s after wake,
+  and from the drop popup's Reconnect button; the 250 ms status poll never
+  restarts one.  Checked against local fake nodes (127.0.0.1 only), 20 s
+  each: drop after login -> 1 connect, stopped; refused -> next try in
+  300 s, stop immediate; reset before the login is sent -> treated as a
+  network error (5-minute retry).
+
+2. SPACE WEATHER -> SEPARATE PACKAGE ../spacewx (option B)
+  New package ~/Desktop/Python/spacewx (src/spacewx):
+    client.py  — the fetches from src/space_weather.py; loggers are given
+                 by the program (set_loggers) instead of importing
+                 connection_log / error_log; one "donki" entry for all keys.
+    cache.py   — one JSON file per source in a folder shared by every
+                 program on the computer (macOS ~/Library/Caches/SpaceWx,
+                 Windows %LOCALAPPDATA%\SpaceWx, Linux ~/.cache/spacewx);
+                 atomic replace; a fetch is claimed (attempted_at written)
+                 before it runs; in memory only if the folder can't be written.
+    panel.py   — src/space_weather_panel.py, plus set_checks_enabled()
+                 ("Space WX off", buttons disabled, no fetches); status bar
+                 optional; checks the cache every minute (fetch intervals
+                 unchanged), so another program's fetch shows within a minute.
+    app.py     — stand-alone one-row window: `uv run spacewx [--api-key KEY]`.
+    tests/     — 25 tests, network-free (client, cache sharing, panel).
+  Qt is an optional extra ("gui"), since DX Spotter and the controller
+  provide PyQt6 themselves (system PyQt6 on Linux).
+
+  DX Spotter:
+    pyproject.toml: dependency "spacewx" with [tool.uv.sources]
+      spacewx = { path = "../spacewx", editable = true }.  Edited by hand:
+      `uv add --offline` could not resolve (uv cache was cleaned).
+      uv.lock NOT updated: run `uv sync` with the network.
+    main_window.py: SpaceWeatherPanel from spacewx.panel.
+    dxspotter.py: spacewx.set_loggers(traffic -> connection_log "SpaceWx",
+      error -> error_log.log_event).
+    docs: usage (shared cache), source_layout, api pages -> spacewx modules;
+      README history.
+  To delete by hand (no longer used): src/space_weather.py,
+    src/space_weather_panel.py, tests/test_space_weather.py.
+
+Verified: spacewx tests 25 passed; DX Spotter tests 130 passed + the
+pre-existing test_snr_absent_defaults_to_zero failure; SpaceWx lines reach
+the Logging Connections tap with the key masked; Sphinx builds (pre-existing
+_static warning only).  No network connections; app not built.
+
+2026-12-27  Settings: Databases tab split
+  settings_dialog.py: the QRZ.com Lookup and Space Weather (NASA DONKI)
+  boxes moved from "Databases" to a new last tab, "Online Services".
+  Databases keeps CTY, FCC, Cluster Spotter Locations and LoTW (page
+  height 582 px, about that of the DX Cluster tab).  "Settings → Online
+  Services" in main_window.py (QRZ no-login hint), docs/display.rst,
+  docs/configuration.rst (new "Online Services tab" heading, [lookup]
+  section); the SettingsDialog docstring lists the new tab.  Fields and
+  saving unchanged.  Tests: 118 passed + pre-existing SNR failure (the 12
+  old space-weather tests went with tests/test_space_weather.py).
+
+2026-12-29  W1AW in a state (W1AW/4GA, W1AW/7WA, W1AW/4 GA)
+  pyhamtools read W1AW/4GA as 4G (Philippines) and W1AW/7WA as 7W
+  (Algeria).  callsign_corrections.py: w1aw_station(call, following) names
+  the station "W1AW/4 GA" (W1AW only; the two letters after the district
+  digit, also after a space, "/" or "-", or as the first upper-case word of
+  the following text, must be one of the 50 states, else the call is left
+  unchanged); split_state() splits the name into "W1AW/4" and "GA".
+  fcc_db.py: us_state_center(state).
+  Applied at intake: dxspotter.py PSK Reporter and cluster spots (cluster
+  comment gives the state for "W1AW/4 GA"); wsjtx_listener.py message
+  parser and busy callback (so the decode cache, reshow gate and dimming
+  use the same name).  get_country_text / get_dxcc look up "W1AW/4".
+  WSJT-X highlight, Configure and fallback Reply text use "W1AW/4GA".
+  adif_log.resolve_was_state: the station's state first.
+  find_grayline_qsos.worked_location: no grid -> center of the station's
+  state (approximate), not W1AW's FCC state (CT).
+  qrz_lookup.lookup: looked up without the state.
+  WSPR / wspr.live calls not changed (a W1AW/4GA call cannot be sent in
+  WSPR).  No distance from the state center (as asked).
+  docs: display.rst (DX Call, WAS), usage.rst (country file); README.
+  Tests: tests/test_w1aw_state.py (22); 140 passed + pre-existing SNR
+  failure.  App not built.
+
+2026-12-29  Version 2026.12.29.0
+  src/version.py bumped from 2026.12.26.0.  README history: new
+  2026.12.29.0 entry with the W1AW change (moved from 2026.12.26.0) and
+  the Settings Online Services tab.

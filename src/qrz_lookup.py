@@ -25,7 +25,7 @@ from dataclasses import dataclass, field, replace
 import keyring
 import keyring.errors
 
-from callsign_corrections import home_call
+from callsign_corrections import home_call, split_state
 from version import __version__
 
 QRZ_XML_URL: str = "https://xmldata.qrz.com/xml/current/"
@@ -136,7 +136,9 @@ class QrzClient:
         """Look up a callsign on QRZ.
 
         If the call has no record and contains a ``/``, its home call is
-        looked up instead (``'DL/W1AW/P'`` → ``'W1AW'``).
+        looked up instead (``'DL/W1AW/P'`` → ``'W1AW'``).  A W1AW station in
+        a state is looked up without the state (``'W1AW/4 GA'`` →
+        ``'W1AW/4'``).
 
         Parameters
         ----------
@@ -149,7 +151,7 @@ class QrzClient:
             The lookup result; ``error`` is set (and ``found`` is ``False``)
             on a login or network failure.
         """
-        call = call.strip().upper()
+        call = split_state(call.strip().upper())[0]
         with self._lock:
             cached = self._cache.get(call)
             if cached is not None:

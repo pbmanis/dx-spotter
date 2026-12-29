@@ -21,7 +21,10 @@ The columns, left to right:
      - Callsign of the spotted station.  For a PSK Reporter report of *your*
        signal (your callsign was heard), and for a WSPR "heard me" report,
        this is the station that heard you.  Right-click for the station's
-       QRZ.com record and LoTW status.
+       QRZ.com record and LoTW status.  W1AW signing from a state
+       (``W1AW/4GA``, ``W1AW/7WA``, ``W1AW/4 GA``) shows as ``W1AW/4 GA``,
+       one row per state; the entity and lookups use ``W1AW/4``, and the
+       row is placed at the center of the state when it has no grid.
    * - **SNR**
      - Signal-to-noise ratio in dB as reported, e.g. ``-10 dB``.  When the
        station's WSJT-X decode passes the filters along with other sources,
@@ -186,7 +189,7 @@ page in your browser.  On macOS with Safari, Chrome, Edge or Brave, the page
 replaces the one in a tab already showing qrz.com instead of opening a new
 tab; see :ref:`Opening QRZ pages in the browser <opening-qrz-pages>`.
 
-QRZ lookups need a QRZ.com login (Settings → Databases); without one the
+QRZ lookups need a QRZ.com login (Settings → Online Services); without one the
 popup shows only the LoTW status.  Each call is looked up once per session.
 
 Award criteria
@@ -224,7 +227,8 @@ the left panel.
    * - **WAS**
      - Worked All States, judged per band (the label shows the selected
        band).  A US station's state comes from your log, or else from the
-       FCC database (not for portable calls such as ``W1AW/4``).  The Entity
+       FCC database (not for portable calls such as ``W1AW/4``); a W1AW
+       station in a state (``W1AW/4 GA``) is in that state.  The Entity
        column shows ``US <state>``.  Non-US stations and US stations whose
        state is unknown are **n/a**.
 

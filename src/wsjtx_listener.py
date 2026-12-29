@@ -55,6 +55,7 @@ import time
 from typing import Callable
 
 import connection_log
+from callsign_corrections import w1aw_station
 
 
 _CALL_RE = re.compile(r'^[A-Z0-9]{1,3}\d[A-Z0-9]{0,3}[A-Z](?:/[A-Z0-9]+)?$')
@@ -803,7 +804,9 @@ class WsjtxListener:
                         and parts[0] != 'CQ'
                         and _looks_like_call(parts[0])
                         and _looks_like_call(parts[1])):
-                    self.on_call_busy(parts[1].upper())
+                    self.on_call_busy(
+                        w1aw_station(parts[1].upper(), ' '.join(parts[2:]))
+                    )
 
                 result = self._extract_call_grid(msg)
                 if result is None:
@@ -915,7 +918,7 @@ class WsjtxListener:
                     if i + 1 < len(parts) and _looks_like_grid(parts[i + 1])
                     else ''
                 )
-                return parts[i], grid, 'cq'
+                return w1aw_station(parts[i], ' '.join(parts[i + 1:])), grid, 'cq'
             return None
 
         # Non-CQ messages: "<CALLED_CALL> <TX_CALL> <report/grid/...>"
@@ -924,6 +927,6 @@ class WsjtxListener:
             grid = parts[2] if len(parts) >= 3 and _looks_like_grid(parts[2]) else ''
             called = parts[0].upper().rstrip('/P')
             kind = 'me' if self.my_call and called == self.my_call else 'other'
-            return parts[1], grid, kind
+            return w1aw_station(parts[1], ' '.join(parts[2:])), grid, kind
 
         return None

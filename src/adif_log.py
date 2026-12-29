@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import fcc_db
+from callsign_corrections import split_state
 
 if TYPE_CHECKING:
     from appconfig import AppConfig
@@ -818,8 +819,11 @@ class ADIFLog:
     def resolve_was_state(self, call: str, dxcc: int) -> str:
         """Resolve the US state for a callsign for WAS award purposes.
 
-        Tries the logged QSO state first (:meth:`call_state`); if the call has
-        no logged US contact, falls back to an FCC callsign-database lookup.
+        A W1AW station in a state (``'W1AW/4 GA'``, see
+        :func:`callsign_corrections.w1aw_station`) is in that state.
+        Otherwise tries the logged QSO state first (:meth:`call_state`); if
+        the call has no logged US contact, falls back to an FCC
+        callsign-database lookup.
         The FCC fallback is skipped for portable/mobile callsigns (containing
         ``'/'``) that have no logged state, since the FCC record reflects the
         operator's home license, not necessarily the state they are currently
@@ -843,7 +847,7 @@ class ADIFLog:
         """
         if dxcc != 291:
             return ''
-        state = self.call_state(call)
+        state = split_state(call)[1] or self.call_state(call)
         if state:
             return state
         if '/' in call:

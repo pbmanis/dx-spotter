@@ -21,16 +21,91 @@ JD1
 3Y
     District digit ``0`` → Bouvet Island (ADIF 24);
     district digit ``9`` → Peter I Island (ADIF 199).
+
+W1AW portable in a state
+    ARRL operates W1AW from each state with the state added to the call
+    (``W1AW/4GA``, ``W1AW/7WA``, also written ``W1AW/4 GA``), which
+    pyhamtools reads as a foreign prefix (4G Philippines, 7W Algeria).
+    :func:`w1aw_station` names such a station ``'W1AW/4 GA'`` (one table row
+    per state), and :func:`split_state` splits that name into the callsign
+    used for lookups (``'W1AW/4'``, United States) and the state.
 """
+
 from __future__ import annotations
 
 import re
+
+import fcc_db
 
 # -- compiled patterns -------------------------------------------------------
 
 _KG4 = re.compile(r"^KG4([A-Z]{2,})$", re.IGNORECASE)
 _JD1 = re.compile(r"^JD1([A-Z])", re.IGNORECASE)
 _3Y = re.compile(r"^3Y(\d)", re.IGNORECASE)
+# W1AW/<district><state>, the state optionally after a space, "/" or "-"
+_W1AW_STATE = re.compile(r"^(W1AW/\d)[ /-]?([A-Z]{2})$")
+_W1AW_DISTRICT = re.compile(r"^W1AW/\d$")
+# Abbreviations in the FCC state table that are not states
+_NOT_STATES: frozenset[str] = frozenset({"DC", "GU", "MP", "PR", "VI"})
+
+
+def _is_state(letters: str) -> bool:
+    # Whether two letters are the postal abbreviation of one of the 50 states.
+    return letters not in _NOT_STATES and fcc_db.us_state_center(letters) is not None
+
+
+def w1aw_station(call: str, following: str = "") -> str:
+    """Return the station name of a W1AW call that carries a US state.
+
+    ``'W1AW/4GA'``, ``'W1AW/4-GA'`` and ``'W1AW/4/GA'`` become
+    ``'W1AW/4 GA'``; so does ``'W1AW/4'`` when *following* starts with the
+    state (``'W1AW/4 GA'`` split into a call and the rest of a message).
+    Every other call, including a W1AW call whose letters are not a state,
+    is returned unchanged.
+
+    Parameters
+    ----------
+    call : str
+        Callsign as received.
+    following : str, optional
+        The text after the call (a cluster spot comment, or the rest of a
+        WSJT-X message); its first word is taken as the state only when it
+        is two upper-case letters naming a state.
+
+    Returns
+    -------
+    str
+        ``'W1AW/<district> <state>'``, or *call* unchanged.
+    """
+    upper: str = call.strip().upper()
+    words: list[str] = following.split()
+    if words and _W1AW_DISTRICT.match(upper):
+        upper = f"{upper} {words[0]}"
+    m = _W1AW_STATE.match(upper)
+    if m is None or not _is_state(m.group(2)):
+        return call
+    return f"{m.group(1)} {m.group(2)}"
+
+
+def split_state(call: str) -> tuple[str, str]:
+    """Split a W1AW station name into its callsign and US state.
+
+    Parameters
+    ----------
+    call : str
+        Callsign or station name from :func:`w1aw_station`
+        (e.g. ``'W1AW/4 GA'``).
+
+    Returns
+    -------
+    tuple[str, str]
+        ``('W1AW/4', 'GA')`` for a W1AW station in a state; ``(call, '')``
+        for every other call.
+    """
+    m = _W1AW_STATE.match(call)
+    if m is None or not _is_state(m.group(2)):
+        return call, ""
+    return m.group(1), m.group(2)
 
 
 def home_call(call: str) -> str:
